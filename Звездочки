@@ -1,0 +1,5062 @@
+import telebot
+import time
+import threading
+import random
+import json
+from datetime import datetime
+from telebot import types
+
+bot = telebot.TeleBot("8816361936:AAEo8kdL_d5v0P9zMEiAh7LrxMbE0aMp-tY")
+
+# ============================================================
+# КАПЧА ПРИ ПЕРШОМУ ЗАПУСКУ
+# ============================================================
+
+captcha_users = {}
+
+
+def generate_captcha():
+    a = random.randint(1, 15)
+    b = random.randint(1, 15)
+    return a, b, a + b
+
+DATA_FILE = "data.json"
+ADMIN_ID = 7048446334
+CHANNEL_ID = -1003875779427
+
+# ----------------------------
+# Глобальні змінні
+# ----------------------------
+data = {}
+waiting_for_promocode = {}
+user_task_index = {}
+admin_states = {}
+admin_mode = {}
+game_sessions = {}  # ← ДОДАТИ цей рядок
+
+bot.set_my_commands([
+    telebot.types.BotCommand("start", "🔄 Перезапустить бота"),
+    telebot.types.BotCommand("myprofile", "👤 Профиль"),
+    telebot.types.BotCommand("farmstars", "💸 Заработать"),
+    telebot.types.BotCommand("withdraw", "🎁 Вывести"),
+    telebot.types.BotCommand("shop", "🛍️ Купить подарки")
+])
+
+# ----------------------------
+# Робота з файлом даних
+# ----------------------------
+def load_data():
+    global data
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except:
+        data = {}
+
+    # Гарантуємо наявність всіх необхідних полів
+    defaults = {
+        "balances": {},
+        "referred": [],
+        "referral_times": {},  # ← ДОДАТИ: {ref_id: {uid: timestamp}}
+        "banned": {},
+        "completed_tasks": {},
+        "tasks": [],
+        "promocodes": {},
+        "users": [],
+        "referrals": {},
+        "used_promocodes": {},
+        "special_links": {},
+        "user_sources": {},
+        "game_stats": {},
+        "game_history": [],
+        "game_invoices": {},
+        "usernames": {},
+        "sponsor_channels": [],
+        "subscribed_users": {},
+        "referral_bonuses": {},
+        "delayed_messages": [],
+        "referral_reward": 2.5,
+        "blocked_countries": [],
+        "blocked_message": "🚫 К сожалению, ваш регион недоступен для использования бота.",
+        "user_countries": {},
+        "required_clicks": {},
+        "user_channel_clicks": {},
+        "sponsor_limits": {},
+        "sponsor_counts": {},
+        "completed_channels": {},
+        "special_links": {},
+        "user_sources": {},
+        "game_stats": {},
+        "game_history": [],
+        "game_invoices": {},
+        "usernames": {},
+        "sponsor_users_per_channel": {},  # ← ДОДАТИ: {channel_id: [user_id1, user_id2, ...]}
+        "completed_channels": {},
+        "application_channels": [],  # ← ДОДАТИ: канали, де потрібна заявка
+        "sponsor_application_channels": [],  # ← ДОДАТИ: спонсори, де потрібна заявка
+        "gifts_issued": {}, # {user_id: [gift_name, ...]}
+        "gift_items": {},  # {gift_key: {"name": "🧸 Мишки", "price": 9}}
+    }
+
+    for key, val in defaults.items():
+        if key not in data:
+            data[key] = val
+
+def save_data():
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def award_referral_bonus(user_id):
+    """Нараховує бонус рефереру після повної реєстрації реферала"""
+    uid = str(user_id)
+
+    reward = data.get("referral_reward", 2.5)  # ← Використовуємо налаштування
+
+    for ref_id, refs in data.get("referrals", {}).items():
+        if uid in refs:
+            if "referral_bonuses" not in data:
+                data["referral_bonuses"] = {}
+            if str(ref_id) not in data["referral_bonuses"]:
+                data["referral_bonuses"][str(ref_id)] = []
+
+            if uid not in data["referral_bonuses"][str(ref_id)]:
+                add_balance(int(ref_id), reward)  # ← Використовуємо налаштування
+                data["referral_bonuses"][str(ref_id)].append(uid)
+                save_data()
+
+                try:
+                    bot.send_message(
+                        int(ref_id),
+                        f"🎉 Ваш реферал ({uid}) завершил регистрацию!\n"
+                        f"💰 На баланс зачислено +{reward}⭐️"
+                    )
+                except:
+                    pass
+            break
+
+
+def register_user(user, ref_id=None, source_link=None):
+    user_id = str(user.id)
+
+    if user_id in data["users"]:
+        return
+
+    data["users"].append(user_id)
+
+    if user_id not in data["balances"]:
+        data["balances"][user_id] = 0.0
+
+    if "usernames" not in data:
+        data["usernames"] = {}
+    if user.username:
+        data["usernames"][user_id] = user.username
+
+    if ref_id:
+        ref_id = str(ref_id)
+        if ref_id != user_id:
+            if ref_id not in data["referrals"]:
+                data["referrals"][ref_id] = []
+            if user_id not in data["referrals"][ref_id]:
+                data["referrals"][ref_id].append(user_id)
+
+                # Зберігаємо час реєстрації реферала
+                if "referral_times" not in data:
+                    data["referral_times"] = {}
+                if ref_id not in data["referral_times"]:
+                    data["referral_times"][ref_id] = {}
+                data["referral_times"][ref_id][user_id] = int(time.time())
+
+    if source_link and user_id not in data["user_sources"]:
+        data["user_sources"][user_id] = source_link
+
+    save_data()
+
+load_data()
+
+# ----------------------------
+# Допоміжні функції
+# ----------------------------
+def is_banned(user_id):
+    return str(user_id) in data["banned"]
+
+def check_application_status(user_id, channel_id):
+    """Перевіряє, чи подав користувач заявку в канал"""
+    try:
+        # Отримуємо інформацію про користувача в каналі
+        member = bot.get_chat_member(channel_id, user_id)
+        # Статуси: "creator", "administrator", "member", "restricted", "left", "kicked"
+        # Якщо статус "left" - не подавав заявку
+        # Якщо статус "kicked" - був вигнаний
+        # Якщо статус "restricted" - подав заявку, але не прийнятий
+        # Якщо статус "member", "administrator", "creator" - прийнятий
+        if member.status in ["restricted", "member", "administrator", "creator"]:
+            return True
+        return False
+    except Exception as e:
+        # Якщо помилка - можливо, користувач ніколи не взаємодіяв з каналом
+        return False
+
+
+def add_channel_click(user_id, channel_id):
+    """Додає клік користувача по каналу"""
+    uid = str(user_id)
+
+    if "user_channel_clicks" not in data:
+        data["user_channel_clicks"] = {}
+    if uid not in data["user_channel_clicks"]:
+        data["user_channel_clicks"][uid] = {}
+
+    data["user_channel_clicks"][uid][channel_id] = data["user_channel_clicks"][uid].get(channel_id, 0) + 1
+    save_data()
+
+def is_user_registered(user_id):
+    """Перевіряє, чи користувач пройшов реєстрацію"""
+    return str(user_id) in data["users"]
+
+def get_balance(user_id):
+    uid = str(user_id)
+    return data["balances"].get(uid, 0.0)
+
+def add_balance(user_id, amount):
+    uid = str(user_id)
+    data["balances"][uid] = get_balance(user_id) + float(amount)
+    save_data()
+
+def search_user_local(username):
+    """
+    Шукає користувача за username у локальній базі даних
+    """
+    if "usernames" not in data:
+        return None
+
+    username = username.lower().replace("@", "")
+
+    for uid, uname in data["usernames"].items():
+        if uname.lower() == username:
+            return uid
+
+    return None
+
+
+def check_subscriptions(user_id):
+    channels = data.get("sponsor_channels", [])
+    not_subscribed = []
+    limits = data.get("sponsor_limits", {})
+    counts = data.get("sponsor_counts", {})
+    app_channels = [ch["id"] for ch in data.get("sponsor_application_channels", [])]
+
+    for channel in channels:
+        channel_id = channel["id"]
+
+        limit = limits.get(channel_id, 0)
+        if limit > 0:
+            current_count = counts.get(channel_id, 0)
+            if current_count >= limit:
+                continue
+
+        try:
+            member = bot.get_chat_member(channel_id, user_id)
+
+            if channel_id in app_channels:
+                # Для каналів із заявками
+                if member.status not in ["restricted", "member", "administrator", "creator"]:
+                    not_subscribed.append(channel)
+            else:
+                # Звичайна перевірка
+                if member.status not in ["member", "administrator", "creator"]:
+                    not_subscribed.append(channel)
+        except:
+            not_subscribed.append(channel)
+
+    return not_subscribed
+
+
+
+def get_user_country(user_id):
+    """Отримує код країни користувача через Telegram API"""
+    try:
+        # Отримуємо інформацію про користувача
+        user_info = bot.get_chat(user_id)
+
+        # Перевіряємо, чи є інформація про країну
+        if hasattr(user_info, 'language_code'):
+            lang = user_info.language_code
+            # language_code виглядає як "uk", "ru", "en"
+            # Можна використовувати як код країни
+            return lang, lang  # повертаємо і код мови, і код країни
+        return None, None
+    except:
+        return None, None
+
+
+def is_country_blocked(user_id):
+    """Перевіряє, чи заблокована країна користувача"""
+    blocked = data.get("blocked_countries", [])
+    if not blocked:
+        return False
+
+    uid = str(user_id)
+
+    # 1. Спочатку перевіряємо за номером телефону (якщо є)
+    user_countries = data.get("user_countries", {})
+    if uid in user_countries:
+        country_code = user_countries[uid]
+        if country_code in blocked:
+            return True
+
+    # 2. Потім перевіряємо language_code (мову інтерфейсу)
+    try:
+        user_info = bot.get_chat(user_id)
+        lang_code = getattr(user_info, 'language_code', None)
+
+        # Виводимо в консоль для перевірки
+        print(f"User {user_id} language_code: {lang_code}")
+
+        if lang_code and lang_code in blocked:
+            return True
+    except Exception as e:
+        print(f"Error checking language: {e}")
+
+    return False
+
+
+def show_subscription_check(message, user_id):
+    """Показує повідомлення з перевіркою підписки"""
+    not_subscribed = check_subscriptions(user_id)
+
+    if not not_subscribed:
+        # НЕ збільшуємо лічильник тут - це робиться в check_subscription_callback
+        if str(user_id) not in data.get("subscribed_users", {}):
+            data["subscribed_users"][str(user_id)] = True
+            save_data()
+            award_referral_bonus(user_id)
+
+        back_to_menu(message)
+        threading.Thread(target=send_tasks_after_delay, args=(message.chat.id, user_id, 3)).start()
+        return
+
+    text = "📢 <b>Для использования бота подпишитесь на каналы:</b>\n\n"
+    markup = types.InlineKeyboardMarkup(row_width=1)
+
+    for channel in not_subscribed:
+        text += f"• {channel['name']}\n"
+        button_text = channel.get('button_text', f"📢 {channel['name']}")
+        markup.add(types.InlineKeyboardButton(button_text, url=channel['link']))
+
+    markup.add(types.InlineKeyboardButton("✅ Проверить подписку", callback_data="check_subscription"))
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+
+
+
+
+# ----------------------------
+# Затримка після старту
+# ----------------------------
+def delayed_message(chat_id):
+    time.sleep(5)
+    bot.send_message(chat_id, "⏳ Ещё немного... уже почти готово 😉")
+
+
+def send_task(chat_id, user_id):
+    uid = str(user_id)
+    tasks = data["tasks"]
+    if not tasks:
+        bot.send_message(chat_id, "❌ Доступных заданий пока нет")
+        return
+
+    if uid not in user_task_index:
+        user_task_index[uid] = 0
+
+    while True:
+        idx = user_task_index[uid]
+        if idx >= len(tasks):
+            bot.send_message(chat_id, "❌ Доступных заданий пока нет\nПроверьте через несколько часов")
+            return
+
+        task = tasks[idx]
+        channel_id = task["channel_id"]
+
+        # Перевіряємо ТІЛЬКИ за completed_channels
+        if "completed_channels" not in data:
+            data["completed_channels"] = {}
+        if uid not in data["completed_channels"]:
+            data["completed_channels"][uid] = []
+
+        if channel_id in data["completed_channels"][uid]:
+            user_task_index[uid] += 1
+            continue
+
+        if task.get("uses", 0) >= task.get("max_uses", 999999):
+            user_task_index[uid] += 1
+            continue
+        break
+
+    task = tasks[idx]
+    # ... решта без змін
+
+    task_text = task.get('text', '⭐️ Собирай звёзды за выполнение простых заданий')
+    task_link = task.get('link', '')
+
+    text = (
+        f"{task_text}\n\n"
+        f"📌 Для выполнения задания нужно подписаться на канал:\n"
+        f"{task_link}\n\n"
+        f"🎁 Награда: {task['reward']}⭐️\n"
+        f"📊 Выполнено: {task.get('uses', 0)}/{task.get('max_uses', '∞')}"
+    )
+
+    markup = types.InlineKeyboardMarkup()
+
+    # Додаємо кнопку "Перейти" тільки якщо посилання є валідним HTTP/HTTPS
+    if task_link and (
+            task_link.startswith("http://") or task_link.startswith("https://") or task_link.startswith("t.me/")):
+        if not task_link.startswith("http"):
+            task_link = "https://" + task_link
+        markup.row(
+            types.InlineKeyboardButton("🔗 Перейти", url=task_link),
+            types.InlineKeyboardButton("⏭️ Пропустить", callback_data="skip_task")
+        )
+    else:
+        # Якщо це ID каналу або щось інше, показуємо тільки кнопку "Пропустить"
+        markup.row(
+            types.InlineKeyboardButton("⏭️ Пропустить", callback_data="skip_task")
+        )
+
+    markup.row(
+        types.InlineKeyboardButton("✅ Подтвердить", callback_data="check_task")
+    )
+    bot.send_message(chat_id, text, reply_markup=markup)
+
+
+
+# ----------------------------
+# Обробка пропуску завдання
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "skip_task")
+def skip_task(call):
+    # Нараховуємо клік для каналу завдання
+    uid = str(call.from_user.id)
+    # Отримуємо поточне завдання
+    idx = user_task_index.get(uid, 0)
+    if idx < len(data["tasks"]):
+        task = data["tasks"][idx]
+        channel_id = task.get("channel_id")
+        if channel_id:
+            add_channel_click(call.from_user.id, channel_id)
+
+    if uid in user_task_index:
+        user_task_index[uid] += 1
+    send_task(call.message.chat.id, call.from_user.id)
+
+# ----------------------------
+# Перевірка виконання завдання
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "check_task")
+def check_task(call):
+    user_id = call.from_user.id
+    uid = str(user_id)
+    tasks = data["tasks"]
+    if not tasks:
+        bot.answer_callback_query(call.id, "Нет заданий", show_alert=True)
+        return
+
+    idx = user_task_index.get(uid, 0)
+    if idx >= len(tasks):
+        bot.answer_callback_query(call.id, "Нет доступных заданий", show_alert=True)
+        return
+
+    task = tasks[idx]
+    channel_id = task["channel_id"]
+
+    # Перевіряємо ТІЛЬКИ за completed_channels
+    if "completed_channels" not in data:
+        data["completed_channels"] = {}
+    if uid not in data["completed_channels"]:
+        data["completed_channels"][uid] = []
+
+    if channel_id in data["completed_channels"][uid]:
+        bot.answer_callback_query(call.id, "Вы уже выполнили это задание", show_alert=True)
+        user_task_index[uid] += 1
+        send_task(call.message.chat.id, user_id)
+        return
+
+    try:
+        member = bot.get_chat_member(channel_id, user_id)
+
+        # Перевіряємо, чи це канал із заявками
+        app_channels = data.get("application_channels", [])
+        is_application_channel = False
+        for ch in app_channels:
+            if ch["id"] == channel_id:
+                is_application_channel = True
+                break
+
+        if is_application_channel:
+            # Для каналів із заявками: restricted (заявка подана), member, admin, creator
+            if member.status in ["restricted", "member", "administrator", "creator"]:
+                # Заявка подана - виконуємо завдання
+                reward = task["reward"]
+                add_balance(user_id, reward)
+                task["uses"] = task.get("uses", 0) + 1
+
+                if uid in data["user_sources"]:
+                    src = data["user_sources"][uid]
+                    if src in data["special_links"]:
+                        data["special_links"][src]["task_completions"] = data["special_links"][src].get(
+                            "task_completions", 0) + 1
+
+                data["completed_channels"][uid].append(channel_id)
+                save_data()
+
+                bot.send_message(call.message.chat.id, f"🎉 Задание выполнено! +{reward}⭐️")
+                user_task_index[uid] = idx + 1
+                send_task(call.message.chat.id, user_id)
+            else:
+                bot.answer_callback_query(call.id, "Вы не подали заявку в канал", show_alert=True)
+        else:
+            # Звичайна перевірка підписки
+            if member.status in ["member", "administrator", "creator"]:
+                reward = task["reward"]
+                add_balance(user_id, reward)
+                task["uses"] = task.get("uses", 0) + 1
+
+                if uid in data["user_sources"]:
+                    src = data["user_sources"][uid]
+                    if src in data["special_links"]:
+                        data["special_links"][src]["task_completions"] = data["special_links"][src].get(
+                            "task_completions", 0) + 1
+
+                data["completed_channels"][uid].append(channel_id)
+                save_data()
+
+                bot.send_message(call.message.chat.id, f"🎉 Задание выполнено! +{reward}⭐️")
+                user_task_index[uid] = idx + 1
+                send_task(call.message.chat.id, user_id)
+            else:
+                bot.answer_callback_query(call.id, "Вы не подписаны на канал", show_alert=True)
+    except Exception as e:
+        bot.answer_callback_query(call.id, "Ошибка проверки. Возможно, бот не в канале.", show_alert=True)
+        print(e)
+
+
+
+# ----------------------------
+# Команда /start
+# ============================================================
+@bot.message_handler(commands=['start'])
+def start(message):
+    user_id = str(message.from_user.id)
+
+    # Перевірка на заборонену країну
+    if is_country_blocked(message.from_user.id):
+        blocked_msg = data.get("blocked_message", "🚫 К сожалению, ваш регион недоступен.")
+        bot.send_message(message.chat.id, blocked_msg)
+        return
+
+    if is_banned(message.from_user.id):
+        reason = data["banned"].get(str(message.from_user.id), "без причины")
+        bot.send_message(message.chat.id, f"🚫 Вы заблокированы\n\nПричина: {reason}")
+        return
+    # ... решта коду
+
+    args = message.text.split()
+    start_arg = args[1] if len(args) > 1 else None
+
+    # Новий користувач → вибір: гра або капча
+    if user_id not in data["users"]:
+        # Зберігаємо аргумент для реферала/спецпосилання
+        captcha_users[message.from_user.id] = {
+            "answer": None,
+            "start_arg": start_arg,
+            "state": "first_choice"  # стан вибору
+        }
+
+        text = (
+            "🎉 <b>Добро пожаловать!</b>\n\n"
+            "Выберите, что хотите сделать:"
+        )
+
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(
+            types.InlineKeyboardButton("🛍️ Магазин подарков", callback_data="first_choice_game"),
+            types.InlineKeyboardButton("🤖 Пройти капчу и войти", callback_data="first_choice_captcha")
+        )
+
+        bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+        return
+
+    # Існуючий користувач – обробляємо посилання, якщо є
+    if start_arg:
+        if start_arg.isdigit():
+            pass
+        else:
+            if start_arg in data.get("special_links", {}):
+                data["special_links"][start_arg]["clicks"] = data["special_links"][start_arg].get("clicks", 0) + 1
+                if user_id not in data["user_sources"]:
+                    data["user_sources"][user_id] = start_arg
+                save_data()
+
+
+    # Перевіряємо підписку на спонсорів
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+
+    back_to_menu(message)  # ← ПЕРЕМІСТИ сюди!
+
+    # Додаємо затримку 3 секунди перед відправкою завдань
+    threading.Thread(target=send_tasks_after_delay, args=(message.chat.id, message.from_user.id, 3)).start()
+
+
+# Користувач вибрав гру
+@bot.callback_query_handler(func=lambda call: call.data == "first_choice_game")
+def first_choice_game(call):
+    user_id = call.from_user.id
+
+    if user_id not in captcha_users:
+        bot.answer_callback_query(call.id, "❌ Сессия истекла")
+        return
+
+    # Видаляємо з капчі (не потрібна)
+    start_arg = captcha_users[user_id].get("start_arg")
+    del captcha_users[user_id]
+
+    # Реєструємо користувача
+    register_user(call.message.from_user, ref_id=None, source_link=None)
+
+    # Видаляємо повідомлення з вибором
+    bot.delete_message(call.message.chat.id, call.message.message_id)
+
+    # Показуємо гру
+    bot.send_message(call.message.chat.id, "Мишки по 5 звёзд")
+    shop_menu(call.message)
+
+    bot.answer_callback_query(call.id)
+
+
+# Користувач вибрав капчу
+@bot.callback_query_handler(func=lambda call: call.data == "first_choice_captcha")
+def first_choice_captcha(call):
+    user_id = call.from_user.id
+
+    if user_id not in captcha_users:
+        bot.answer_callback_query(call.id, "❌ Сессия истекла")
+        return
+
+    start_arg = captcha_users[user_id].get("start_arg")
+
+    # Генеруємо капчу
+    a, b, answer = generate_captcha()
+    captcha_users[user_id] = {
+        "answer": answer,
+        "start_arg": start_arg
+    }
+
+    # Видаляємо повідомлення з вибором
+    bot.delete_message(call.message.chat.id, call.message.message_id)
+
+    # Показуємо капчу
+    bot.send_message(
+        call.message.chat.id,
+        f"🤖 Подтвердите, что вы не робот.\n\n"
+        f"Решите пример:\n"
+        f"<b>{a} + {b} = ?</b>",
+        parse_mode="HTML"
+    )
+
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "check_subscription")
+def check_subscription_callback(call):
+    user_id = call.from_user.id
+    uid = str(user_id)
+
+    not_subscribed = check_subscriptions(user_id)
+
+    if not not_subscribed:
+        # Перевіряємо та збільшуємо лічильник для КОЖНОГО каналу
+        for channel in data.get("sponsor_channels", []):
+            channel_id = channel["id"]
+            try:
+                member = bot.get_chat_member(channel_id, user_id)
+                if member.status in ["member", "administrator", "creator"]:
+                    if "sponsor_counts" not in data:
+                        data["sponsor_counts"] = {}
+
+                    # Отримуємо поточний лічильник для цього каналу
+                    current_count = data["sponsor_counts"].get(channel_id, 0)
+
+                    # Перевіряємо, чи цей користувач ВЖЕ був врахований для цього каналу
+                    if "sponsor_users_per_channel" not in data:
+                        data["sponsor_users_per_channel"] = {}
+                    if channel_id not in data["sponsor_users_per_channel"]:
+                        data["sponsor_users_per_channel"][channel_id] = []
+
+                    # Якщо користувач ще не врахований для цього каналу - додаємо
+                    if uid not in data["sponsor_users_per_channel"][channel_id]:
+                        data["sponsor_counts"][channel_id] = current_count + 1
+                        data["sponsor_users_per_channel"][channel_id].append(uid)
+            except:
+                pass
+
+        # Позначаємо, що користувач підписаний (для реферального бонусу)
+        if uid not in data.get("subscribed_users", {}):
+            data["subscribed_users"][uid] = True
+            award_referral_bonus(user_id)
+
+        save_data()
+
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+        bot.send_message(call.message.chat.id, "✅ Спасибо за подписку! Теперь вы можете пользоваться ботом.")
+        back_to_menu(call.message)
+        threading.Thread(target=send_tasks_after_delay, args=(call.message.chat.id, user_id, 3)).start()
+    else:
+        bot.answer_callback_query(call.id, "❌ Вы подписались не на все каналы!", show_alert=True)
+        show_subscription_check(call.message, user_id)
+
+    bot.answer_callback_query(call.id)
+
+
+
+@bot.message_handler(commands=['mylang'])
+def check_my_language(message):
+    """Показує language_code користувача"""
+    try:
+        user_info = bot.get_chat(message.from_user.id)
+        lang_code = getattr(user_info, 'language_code', 'невідомо')
+        bot.reply_to(message, f"Ваш language_code: {lang_code}")
+    except Exception as e:
+        bot.reply_to(message, f"Помилка: {e}")
+
+
+# ============================================================
+# обробка оп
+# ============================================================
+@bot.message_handler(func=lambda m: m.text == "📢 Спонсоры")
+def sponsors_menu(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Добавить канал", callback_data="sponsor_add"),
+        types.InlineKeyboardButton("📋 Список каналов", callback_data="sponsor_list"),
+        types.InlineKeyboardButton("🗑 Удалить канал", callback_data="sponsor_delete"),
+        types.InlineKeyboardButton("👥 Лимит подписок", callback_data="sponsor_set_limit"),  # ← ЗМІНИТИ
+        types.InlineKeyboardButton("📋 Каналы с заявками", callback_data="sponsor_application_menu"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    channels_count = len(data.get("sponsor_channels", []))
+    bot.send_message(
+        message.chat.id,
+        f"📢 <b>Управление спонсорами</b>\n\nКаналов: {channels_count}",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+# обробник спонсорів з заявками
+@bot.callback_query_handler(func=lambda call: call.data == "sponsor_application_menu")
+def sponsor_application_menu(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    app_channels = data.get("sponsor_application_channels", [])
+
+    text = f"📋 <b>Каналы с заявками (для спонсоров)</b>\n\nВсего: {len(app_channels)}\n"
+    if app_channels:
+        for i, ch in enumerate(app_channels, 1):
+            text += f"{i}. {ch['name']} ({ch['id']})\n"
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Добавить канал с заявкой", callback_data="add_sponsor_application"),
+        types.InlineKeyboardButton("🗑 Удалить канал с заявкой", callback_data="delete_sponsor_application"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(call.message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+    bot.answer_callback_query(call.id)
+
+# обробник ліміту підписок
+@bot.callback_query_handler(func=lambda call: call.data == "sponsor_set_limit")
+def sponsor_set_limit_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    channels = data.get("sponsor_channels", [])
+    if not channels:
+        bot.answer_callback_query(call.id, "Нет добавленных каналов", show_alert=True)
+        return
+
+    limits = data.get("sponsor_limits", {})
+    counts = data.get("sponsor_counts", {})
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for channel in channels:
+        channel_id = channel["id"]
+        current_limit = limits.get(channel_id, 0)
+        current_count = counts.get(channel_id, 0)
+
+        if current_limit > 0:
+            limit_text = f"{current_count}/{current_limit}"
+        else:
+            limit_text = f"{current_count}/∞"
+
+        markup.add(types.InlineKeyboardButton(
+            f"👥 {channel['name']} ({limit_text})",
+            callback_data=f"sponsor_limit_{channel_id}"
+        ))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.send_message(call.message.chat.id, "Выберите канал для установки лимита:", reply_markup=markup)
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("sponsor_limit_"))
+def sponsor_limit_start(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    channel_id = call.data.replace("sponsor_limit_", "")
+    limits = data.get("sponsor_limits", {})
+    counts = data.get("sponsor_counts", {})
+    current_limit = limits.get(channel_id, 0)
+    current_count = counts.get(channel_id, 0)
+
+    admin_mode[call.from_user.id] = {
+        "step": "set_sponsor_limit",
+        "channel_id": channel_id
+    }
+
+    bot.send_message(
+        call.message.chat.id,
+        f"Канал: {channel_id}\n"
+        f"Текущие подписки: {current_count}/{current_limit if current_limit > 0 else '∞'}\n\n"
+        f"Введите новый лимит:\n"
+        f"0 - безлимит\n"
+        f"50 - максимум 50 подписок"
+    )
+    bot.answer_callback_query(call.id)
+
+
+# ============================================================
+# Додавання каналу спонсора
+# ============================================================
+@bot.callback_query_handler(func=lambda call: call.data == "sponsor_add")
+def sponsor_add_start(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    admin_mode[call.from_user.id] = {"step": "add_sponsor_link"}
+    bot.send_message(
+        call.message.chat.id,
+        "🔗 Введите ссылку, по которой пользователи будут переходить к спонсору:\n\n"
+        "• Для канала: @username или https://t.me/username\n"
+        "• Для бота: https://t.me/botname\n"
+        "• Для приватного канала: https://t.me/+... или ID"
+    )
+    bot.answer_callback_query(call.id)
+
+# Список каналів спонсорів
+@bot.callback_query_handler(func=lambda call: call.data == "sponsor_list")
+def sponsor_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    channels = data.get("sponsor_channels", [])
+    if not channels:
+        bot.answer_callback_query(call.id, "Нет добавленных каналов", show_alert=True)
+        return
+
+    limits = data.get("sponsor_limits", {})
+    counts = data.get("sponsor_counts", {})
+
+    text = "📋 <b>Список каналов спонсоров:</b>\n\n"
+    for i, channel in enumerate(channels, 1):
+        channel_id = channel["id"]
+        limit = limits.get(channel_id, 0)
+        count = counts.get(channel_id, 0)
+
+        if limit > 0:
+            count_text = f"{count}/{limit}"
+        else:
+            count_text = f"{count}/∞"
+
+        text += f"{i}. {channel['name']}\n"
+        text += f"   ID: {channel['id']}\n"
+        text += f"   👥 Подписки: {count_text}\n\n"
+
+    bot.send_message(call.message.chat.id, text, parse_mode="HTML")
+    bot.answer_callback_query(call.id)
+
+
+# Видалення каналу спонсора
+@bot.callback_query_handler(func=lambda call: call.data == "sponsor_delete")
+def sponsor_delete_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    channels = data.get("sponsor_channels", [])
+    if not channels:
+        bot.answer_callback_query(call.id, "Нет каналов для удаления", show_alert=True)
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for i, channel in enumerate(channels):
+        markup.add(types.InlineKeyboardButton(
+            f"❌ {channel['name']}",
+            callback_data=f"sponsor_del_{i}"
+        ))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.send_message(call.message.chat.id, "Выберите канал для удаления:", reply_markup=markup)
+    bot.answer_callback_query(call.id)
+
+
+# Підтвердження видалення каналу
+@bot.callback_query_handler(func=lambda call: call.data.startswith("sponsor_del_"))
+def sponsor_confirm_delete(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    index = int(call.data.replace("sponsor_del_", ""))
+    channels = data.get("sponsor_channels", [])
+
+    if 0 <= index < len(channels):
+        removed = channels.pop(index)
+        data["sponsor_channels"] = channels
+        save_data()
+        bot.edit_message_text(
+            f"✅ Канал {removed['name']} удалён из спонсоров",
+            call.message.chat.id,
+            call.message.message_id
+        )
+    else:
+        bot.answer_callback_query(call.id, "Канал не найден")
+
+    bot.answer_callback_query(call.id)
+
+# ============================================================
+# ОБРОБКА КОМАНД MENU
+# ============================================================
+@bot.message_handler(commands=['myprofile'])
+def myprofile_command(message):
+    if is_banned(message.from_user.id):
+        return
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        return
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+    my_profile(message)
+
+@bot.message_handler(commands=['farmstars'])
+def farmstars_command(message):
+    if is_banned(message.from_user.id):
+        return
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        return
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+    farm_stars(message)
+
+@bot.message_handler(commands=['withdraw'])
+def withdraw_command(message):
+    if is_banned(message.from_user.id):
+        return
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        return
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+    withdraw(message)
+
+# ============================================================
+# КАПЧА
+# ============================================================
+
+@bot.message_handler(func=lambda message: message.from_user.id in captcha_users)
+def captcha_check(message):
+    user_id = message.from_user.id
+
+    # ДОДАЙ ЦЮ ПЕРЕВІРКУ НА ПОЧАТКУ:
+    # Перевіряємо, чи не заблокована країна
+    if not message.text.isdigit():
+        # Якщо це капча (число), то продовжуємо
+        pass
+    else:
+        # Перевіряємо блокування країни
+        if is_country_blocked(user_id):
+            blocked_msg = data.get("blocked_message", "🚫 К сожалению, ваш регион недоступен.")
+            bot.send_message(message.chat.id, blocked_msg)
+            del captcha_users[user_id]
+            return
+
+    # ... решта коду функції
+
+    if not message.text.isdigit():
+        bot.reply_to(
+            message,
+            "❌ Введите только число."
+        )
+        return
+
+    if int(message.text) != captcha_users[user_id]["answer"]:
+        a, b, answer = generate_captcha()
+
+        captcha_users[user_id]["answer"] = answer
+
+        bot.send_message(
+            message.chat.id,
+            f"❌ Неправильный ответ.\n\n"
+            f"Попробуйте ещё раз:\n"
+            f"<b>{a} + {b} = ?</b>",
+            parse_mode="HTML"
+        )
+        return
+
+    # В кінці функції captcha_check, після перевірки капчі:
+    start_arg = captcha_users[user_id]["start_arg"]
+    del captcha_users[user_id]
+
+    # ДОДАЙ ПЕРЕВІРКУ ТУТ:
+    if is_country_blocked(user_id):
+        blocked_msg = data.get("blocked_message", "🚫 К сожалению, ваш регион недоступен.")
+        bot.send_message(message.chat.id, blocked_msg)
+        return
+
+
+    # Визначаємо, чи це реферал, чи спецпосилання
+    ref_id = None
+    source_link = None
+    if start_arg:
+        if start_arg.isdigit():
+            ref_id = int(start_arg)
+        else:
+            if start_arg in data.get("special_links", {}):
+                data["special_links"][start_arg]["clicks"] = data["special_links"][start_arg].get("clicks", 0) + 1
+                save_data()
+                source_link = start_arg
+
+    register_user(message.from_user, ref_id=ref_id, source_link=source_link)
+
+    bot.send_message(message.chat.id, "✅ Капча пройдена успешно!")
+
+    # Перевіряємо підписку на спонсорів
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(user_id)
+        if not_subscribed:
+            show_subscription_check(message, user_id)
+        else:
+            back_to_menu(message)
+            threading.Thread(target=send_tasks_after_delay, args=(message.chat.id, user_id, 3)).start()
+    else:
+        back_to_menu(message)
+        threading.Thread(target=send_tasks_after_delay, args=(message.chat.id, user_id, 3)).start()
+
+
+# ----------------------------
+# Обробка кнопок меню
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "👤 Профиль")
+def profile_btn(message):
+    if is_banned(message.from_user.id):
+        return
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        return
+    # Перевіряємо підписку на спонсорів
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+    my_profile(message)
+
+
+@bot.message_handler(func=lambda m: m.text == "💸 Заработать ⭐️")
+def farm_btn(message):
+    if is_banned(message.from_user.id):
+        return
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        return
+    # Перевіряємо підписку на спонсорів
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+    farm_stars(message)
+
+@bot.message_handler(func=lambda m: m.text == "🎁 Вывести ⭐️")
+def withdraw_btn(message):
+    if is_banned(message.from_user.id):
+        return
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        return
+    # Перевіряємо підписку на спонсорів
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+    withdraw(message)
+
+
+@bot.message_handler(func=lambda m: m.text == "📋 Задания")
+def tasks_button(message):
+    if is_banned(message.from_user.id):
+        return
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        return
+    # Перевіряємо підписку на спонсорів
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+    user_task_index[str(message.from_user.id)] = 0
+    send_task(message.chat.id, message.from_user.id)
+
+
+@bot.message_handler(commands=['shop'])
+def shop_command(message):
+    if is_banned(message.from_user.id):
+        return
+    shop_menu(message)
+
+# ----------------------------
+# Профіль
+# ----------------------------
+def my_profile(message):
+    balance = get_balance(message.from_user.id)
+    text = (
+        "👤 *Ваш профиль*\n\n"
+        f"💰 Баланс: *{balance}⭐️*\n\n"
+        "📊 Здесь собрана вся информация о вас"
+    )
+    markup = types.InlineKeyboardMarkup()
+    markup.row(types.InlineKeyboardButton("🎁 Ввести промокод", callback_data="promokod"))
+    markup.row(types.InlineKeyboardButton("📢 Канал проекта", url="https://t.me/TestDChenel"))
+    markup.row(types.InlineKeyboardButton("👥 Где брать друзей", url="https://t.me/TestDChenel/2"))
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="Markdown")
+
+@bot.callback_query_handler(func=lambda call: call.data == "promokod")
+def promocode_button(call):
+    waiting_for_promocode[call.from_user.id] = True
+    bot.send_message(call.message.chat.id, "🎁 Введите промокод:")
+
+# ----------------------------
+# Введення промокоду
+# ----------------------------
+@bot.message_handler(func=lambda m: m.from_user.id in waiting_for_promocode)
+def enter_promocode(message):
+    if not is_user_registered(message.from_user.id):
+        bot.send_message(message.chat.id, "❌ Сначала пройдите капчу! Напишите /start")
+        waiting_for_promocode.pop(message.from_user.id, None)
+        return
+    # ... решта коду
+    user_id = message.from_user.id
+    code = message.text.upper()
+    waiting_for_promocode.pop(user_id, None)
+
+    promocodes = data["promocodes"]
+    if code not in promocodes:
+        bot.send_message(message.chat.id, "❌ Неверный промокод")
+        return
+
+    promo = promocodes[code]
+    if promo["uses"] >= promo["max_uses"]:
+        bot.send_message(message.chat.id, "❌ Лимит активаций исчерпан")
+        return
+
+    # Перевірка чи користувач вже використовував цей промокод
+    if "used_promocodes" not in data:
+        data["used_promocodes"] = {}
+    uid = str(user_id)
+    if uid in data["used_promocodes"] and code in data["used_promocodes"][uid]:
+        bot.send_message(message.chat.id, "❌ Вы уже использовали этот промокод")
+        return
+
+    # Нарахування
+    reward = promo["reward"]
+    add_balance(user_id, reward)
+    promo["uses"] += 1
+    if uid not in data["used_promocodes"]:
+        data["used_promocodes"][uid] = []
+    data["used_promocodes"][uid].append(code)
+    save_data()
+
+    bot.send_message(message.chat.id, f"🎉 Успех! +{reward}⭐️")
+
+# ----------------------------
+# Заробити зірки (реферали)
+# ----------------------------
+def farm_stars(message):
+    uid = str(message.from_user.id)
+    ref_link = f"https://t.me/{bot.get_me().username}?start={uid}"
+    ref_count = len(data.get("referrals", {}).get(uid, []))
+    reward = data.get("referral_reward", 2.5)  # ← Використовуємо налаштування
+
+    bot.send_message(
+        message.chat.id,
+        f"💸 *Заработок*\n\n"
+        f"Приглашай друзей и получай *+{reward}⭐️* за каждого!\n\n"
+        f"👥 Приглашено: *{ref_count}*\n\n"
+        f"🔗 Твоя ссылка:\n`{ref_link}`",
+        parse_mode="Markdown"
+    )
+
+
+
+# ----------------------------
+# Вивести зірки
+# ----------------------------
+def withdraw(message):
+    balance = get_balance(message.from_user.id)
+
+    # Спочатку показуємо повідомлення про необхідність написати адміну
+    text = (
+        f"🎁 <b>Вывод звёзд</b>\n\n"
+        f"💰 Ваш баланс: <b>{balance}⭐️</b>\n\n"
+        f"⚠️ <b>Важно!</b>\n"
+        f"Для вывода звёзд сначала напишите администратору:\n"
+        f"👤 @Reignpp\n\n"
+        f"После этого нажмите кнопку ниже:"
+    )
+
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("👤 Написать администратору", url="https://t.me/Chipka_Ckyn")
+    )
+    markup.row(
+        types.InlineKeyboardButton("✅ Я написал(а), продолжить", callback_data="continue_withdraw")
+    )
+
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+# ----------------------------
+# Підтвердження виводу
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "continue_withdraw")
+def continue_withdraw(call):
+    balance = get_balance(call.from_user.id)
+    text = (
+        f"🎁 <b>Вывод</b>\n\n"
+        f"💰 Баланс: <b>{balance}⭐️</b>\n\n"
+        "Выбери подарок:"
+    )
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("15⭐️💝", callback_data="gift_15"),
+        types.InlineKeyboardButton("15⭐️🧸", callback_data="gift_15")
+    )
+    markup.row(
+        types.InlineKeyboardButton("25⭐️🌹", callback_data="gift_25"),
+        types.InlineKeyboardButton("25⭐️🎁", callback_data="gift_25")
+    )
+    markup.row(
+        types.InlineKeyboardButton("50⭐️🍾", callback_data="gift_50"),
+        types.InlineKeyboardButton("50⭐️💐", callback_data="gift_50")
+    )
+    markup.row(
+        types.InlineKeyboardButton("50⭐️🚀", callback_data="gift_50"),
+        types.InlineKeyboardButton("50⭐️🎂", callback_data="gift_50")
+    )
+    markup.row(
+        types.InlineKeyboardButton("100⭐️💎", callback_data="gift_100"),
+        types.InlineKeyboardButton("100⭐️🏆", callback_data="gift_100")
+    )
+    markup.row(
+        types.InlineKeyboardButton("100⭐️💍", callback_data="gift_100")
+    )
+
+    bot.edit_message_text(
+        text,
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("gift_"))
+def handle_gift(call):
+    user_id = call.from_user.id
+    username = call.from_user.username or "нет username"
+    balance = get_balance(user_id)
+
+    if "15" in call.data:
+        price = 15
+    elif "25" in call.data:
+        price = 25
+    elif "50" in call.data:
+        price = 50
+    elif "100" in call.data:
+        price = 100
+    else:
+        return
+
+    if balance < price:
+        bot.answer_callback_query(call.id, "❌ Недостаточно ⭐️", show_alert=True)
+        return
+
+    add_balance(user_id, -price)
+
+    # Формуємо текст для каналу
+    text = (
+        f"📥 НОВЫЙ ВЫВОД\n\n"
+        f"👤 @{username}\n"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"🎁 Подарок: {price}⭐️"
+    )
+
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("✅ Выведено", callback_data=f"done_{user_id}"),
+        types.InlineKeyboardButton("❌ Отклонить", callback_data=f"reject_{user_id}")
+    )
+    markup.row(
+        types.InlineKeyboardButton("🔍 Профиль", callback_data=f"profile_from_gift_{user_id}")
+    )
+
+    # Відправляємо в канал з parse_mode="HTML"
+    bot.send_message(CHANNEL_ID, text, reply_markup=markup, parse_mode="HTML")
+
+    bot.send_message(
+        call.message.chat.id,
+        "✅ Ваша заявка успешно принята\nОжидайте решения модерации (до 24 часов)\nКанал заявок: @WithdrawEgik"
+    )
+
+    bot.answer_callback_query(call.id)
+
+#Обробник кнопки профіль для виводів
+@bot.callback_query_handler(func=lambda call: call.data.startswith("profile_from_gift_"))
+def show_profile_from_gift(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    uid = call.data.replace("profile_from_gift_", "")
+
+    # Отримуємо інформацію про користувача (так само як у пошуку)
+    balance = get_balance(int(uid))
+    is_user_banned = is_banned(int(uid))
+
+    tasks_completed = len(data.get("completed_channels", {}).get(uid, []))
+    referrals_count = len(data.get("referrals", {}).get(uid, []))
+    game_stats_data = data.get("game_stats", {}).get(uid, {"played": 0, "won": 0})
+
+    status = "🚫 Заблокирован" if is_user_banned else "✅ Активен"
+    ban_reason = data.get("banned", {}).get(uid, "")
+
+    found_username = data.get("usernames", {}).get(uid, "")
+
+    user_info_text = f"🆔 ID: <code>{uid}</code>\n"
+    if found_username:
+        user_info_text = f"👤 Username: @{found_username}\n" + user_info_text
+
+    text = (
+        f"👤 <b>Информация о пользователе</b>\n\n"
+        f"{user_info_text}"
+        f"📊 Статус: {status}\n"
+        f"💰 Баланс: <b>{balance}⭐️</b>\n\n"
+        f"📋 Выполнено заданий: {tasks_completed}\n"
+        f"👥 Рефералов: {referrals_count}\n"
+        f"🎮 Игр сыграно: {game_stats_data['played']}\n"
+        f"🎉 Выигрышей в игре: {game_stats_data['won']}\n"
+    )
+
+    if is_user_banned:
+        text += f"\n🚫 Причина блокировки: {ban_reason}"
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+
+    if is_user_banned:
+        markup.add(types.InlineKeyboardButton("✅ Разблокировать", callback_data=f"unban_{uid}"))
+    else:
+        markup.add(types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"banuser_{uid}"))
+
+    markup.add(
+        types.InlineKeyboardButton("💬 Написать", callback_data=f"msguser_{uid}"),
+        types.InlineKeyboardButton("🔄 Обновить", callback_data=f"refresh_{uid}")
+    )
+    markup.add(
+        types.InlineKeyboardButton("👥 Рефералы", callback_data=f"reflist_{uid}"),
+        types.InlineKeyboardButton("➖ Снять звёзды", callback_data=f"take_stars_{uid}")
+    )
+
+    bot.send_message(call.message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("game_"))
+def admin_game_actions(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    if call.data == "game_stats" or call.data == "back_to_game_menu":
+        return
+
+    parts = call.data.split("_")
+
+    if len(parts) < 3:
+        return
+
+    action = parts[1]
+    user_id = int(parts[2])
+
+    msg_text = call.message.text or call.message.caption or ""
+
+    if action == "done":
+        bot.send_message(user_id, "🎉 Ваш выигрыш 15⭐️ в игре «Мишки» подтверждён! Приз отправлен на вывод!")
+        new_text = msg_text + "\n\n✅ ВЫВЕДЕНО"
+        try:
+            bot.edit_message_text(
+                new_text,
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode="HTML"
+            )
+        except:
+            bot.send_message(call.message.chat.id, new_text, parse_mode="HTML")
+
+    elif action == "reject":
+        admin_states[call.from_user.id] = {
+            "type": "game_reject",
+            "user_id": user_id,
+            "msg_id": call.message.message_id,
+            "text": msg_text
+        }
+        bot.send_message(call.message.chat.id, "✏️ Введите причину отказа:")
+
+    bot.answer_callback_query(call.id)
+
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith(("done_", "reject_", "ban_")))
+def admin_actions(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    parts = call.data.split("_")
+    action = parts[0]
+    user_id = int(parts[1])
+
+    # Отримуємо текст повідомлення (HTML)
+    msg_text = call.message.text or call.message.caption or ""
+
+    if action == "done":
+        bot.send_message(user_id, "🎉 Подарок успешно выведен")
+        # Додаємо текст до повідомлення
+        new_text = msg_text + "\n\n✅ ВЫВЕДЕНО"
+        try:
+            bot.edit_message_text(
+                new_text,
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode="HTML"
+            )
+        except:
+            # Якщо не можна редагувати, відправляємо нове повідомлення
+            bot.send_message(call.message.chat.id, new_text, parse_mode="HTML")
+
+    elif action == "reject":
+        price = 15 if "15" in msg_text else 25 if "25" in msg_text else 50 if "50" in msg_text else 100
+
+        admin_states[call.from_user.id] = {
+            "type": "reject",
+            "user_id": user_id,
+            "msg_id": call.message.message_id,
+            "text": msg_text,
+            "price": price
+        }
+        bot.send_message(call.message.chat.id, "✏️ Введите причину отказа:")
+
+    elif action == "ban":
+        price = 15 if "15" in msg_text else 25 if "25" in msg_text else 50 if "50" in msg_text else 100
+
+        admin_states[call.from_user.id] = {
+            "type": "ban",
+            "user_id": user_id,
+            "msg_id": call.message.message_id,
+            "text": msg_text,
+            "price": price
+        }
+        bot.send_message(call.message.chat.id, "🚫 Введите причину бана:")
+
+    bot.answer_callback_query(call.id)
+
+# ----------------------------
+# Створення спецпосилань
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "sp_create")
+def sp_create(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    admin_mode[call.from_user.id] = {"step": "create_special"}
+    bot.send_message(call.message.chat.id,
+                     "Введите код ссылки (латиница и цифры) или `0` для авто-генерации:",
+                     parse_mode="Markdown")
+
+# Перегляд статистики
+@bot.callback_query_handler(func=lambda call: call.data == "sp_stats")
+def sp_stats(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    special = data.get("special_links", {})
+    if not special:
+        bot.answer_callback_query(call.id, "Нет ни одной спецссылки", show_alert=True)
+        return
+    text = "📊 <b>Статистика спецссылок:</b>\n\n"
+    for code, info in special.items():
+        clicks = info.get('clicks', 0)
+        tasks = info.get('task_completions', 0)
+        games = info.get('game_plays', 0)
+
+        text += (
+            f"🔹 <code>{code}</code>\n"
+            f"   👆 Переходов: {clicks}\n"
+            f"   ✅ Заданий: {tasks}\n"
+            f"   🎮 Игр в Мишки: {games}\n\n"
+        )
+    bot.send_message(call.message.chat.id, text, parse_mode="HTML")
+
+# Список для видалення
+@bot.callback_query_handler(func=lambda call: call.data == "sp_delete")
+def sp_delete_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    special = data.get("special_links", {})
+    if not special:
+        bot.answer_callback_query(call.id, "Нет ссылок для удаления", show_alert=True)
+        return
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for code in special:
+        markup.add(types.InlineKeyboardButton(f"❌ {code}", callback_data=f"sp_del_{code}"))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+    bot.send_message(call.message.chat.id, "Выберите ссылку для удаления:", reply_markup=markup)
+
+# Підтвердження видалення
+@bot.callback_query_handler(func=lambda call: call.data.startswith("sp_del_"))
+def sp_confirm_delete(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    code = call.data[7:]  # прибирає префікс "sp_del_"
+    if code in data["special_links"]:
+        del data["special_links"][code]
+        save_data()
+        bot.edit_message_text(f"✅ Ссылка `{code}` удалена", call.message.chat.id,
+                              call.message.message_id, parse_mode="Markdown")
+    else:
+        bot.answer_callback_query(call.id, "Ссылка уже отсутствует")
+
+# Кнопка «Назад» у меню спецпосилань
+@bot.callback_query_handler(func=lambda call: call.data == "sp_back")
+def sp_back(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    bot.delete_message(call.message.chat.id, call.message.message_id)
+    admin_panel(call.message)  # знову покаже адмін-панель
+
+
+@bot.message_handler(func=lambda m: m.from_user.id in admin_states and m.text not in [
+    "⚙️ Админ панель", "👤 Профиль", "📋 Задания", "💸 Заработать ⭐️",
+    "🎁 Вывести ⭐️", "🧸 Мишки", "🔗 Спецссылки", "🔍 Поиск пользователя",
+    "💰 Реферальная награда", "🎟 Промокоды", "📝 Задачи", "🌍 Блокировка стран",
+    "📢 Спонсоры", "⏰ Отложенные сообщения", "⬅️ Назад"
+])
+def admin_text_reason(message):
+    state = admin_states[message.from_user.id]
+    reason = message.text
+    user_id = state["user_id"]
+    msg_id = state["msg_id"]
+    base_text = state["text"]
+
+    # Видаляємо повідомлення "Введите причину..." з особистого чату адміна
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+    except:
+        pass
+
+    if state["type"] == "reject":
+        price = state["price"]
+        add_balance(user_id, price)
+        bot.send_message(user_id, f"❌ Отказ:\n{reason}\n\n⭐️ Баланс возвращён")
+        # Видаляємо повідомлення з каналу
+        try:
+            bot.delete_message(CHANNEL_ID, msg_id)
+        except:
+            pass
+
+    elif state["type"] == "ban_user":
+        user_id = state["user_id"]
+        uid = str(user_id)
+        data["banned"][uid] = reason
+        save_data()
+        try:
+            bot.send_message(user_id, f"🚫 Вы заблокированы\n\nПричина: {reason}")
+        except:
+            pass
+        try:
+            bot.edit_message_text(
+                f"👤 Пользователь {uid} заблокирован\nПричина: {reason}",
+                state["chat_id"],
+                state["msg_id"]
+            )
+        except:
+            pass
+
+    elif state["type"] == "ban":
+        data["banned"][str(user_id)] = reason
+        save_data()
+        bot.send_message(user_id, f"🚫 Вы заблокированы\n\nПричина: {reason}")
+        # Видаляємо повідомлення з каналу
+        try:
+            bot.delete_message(CHANNEL_ID, msg_id)
+        except:
+            pass
+
+    elif state["type"] == "game_reject":
+        bot.send_message(user_id, f"❌ Ваш выигрыш в игре «Мишки» отклонён\n\nПричина: {reason}")
+        # Видаляємо повідомлення з каналу
+        try:
+            bot.delete_message(CHANNEL_ID, msg_id)
+        except:
+            pass
+
+    del admin_states[message.from_user.id]
+
+
+
+# ----------------------------
+# Обробка спецпосилань
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "🔗 Спецссылки")
+def special_links_menu(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Создать", callback_data="sp_create"),
+        types.InlineKeyboardButton("📊 Статистика", callback_data="sp_stats"),
+        types.InlineKeyboardButton("🗑 Удалить", callback_data="sp_delete"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+    bot.send_message(message.chat.id, "🔗 Управление специальными ссылками:", reply_markup=markup)
+
+# ----------------------------
+# Адмін панель
+# ----------------------------
+@bot.message_handler(commands=['admin'])
+def admin_panel(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.row("👤 Профиль", "📋 Задания")
+    markup.row("💸 Заработать ⭐️", "🎁 Вывести ⭐️")
+    markup.row("🎟 Промокоды", "📝 Задачи", "📢 Рассылка")
+    markup.row("📊 Статистика", "🔗 Спецссылки", "🔍 Поиск пользователя")
+    markup.row("📢 Спонсоры", "⏰ Отложенные сообщения", "💰 Реферальная награда", "🎁 Управление подарками")
+    markup.row("🌍 Блокировка стран", "📦 Выданные подарки", "⬅️ Назад")
+    bot.send_message(message.chat.id, "⚙️ Админ панель", reply_markup=markup)
+
+@bot.message_handler(func=lambda m: m.text == "⚙️ Админ панель")
+def open_admin_panel(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    admin_panel(message)
+
+
+@bot.message_handler(func=lambda m: m.text == "🎁 Управление подарками" and m.from_user.id == ADMIN_ID)
+def manage_gifts_menu(message):
+    gifts = data.get("gift_items", {})
+
+    text = "🎁 <b>Управление подарками</b>\n\n"
+    if gifts:
+        text += "<b>Текущие подарки:</b>\n"
+        for key, gift in gifts.items():
+            text += f"• {gift['name']} — {gift['price']}⭐️ (ID: {key})\n"
+    else:
+        text += "Нет добавленных подарков\n"
+
+    text += "\nВыберите действие:"
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Добавить подарок", callback_data="admin_add_gift"),
+        types.InlineKeyboardButton("✏️ Изменить цену", callback_data="admin_edit_gift_price"),
+        types.InlineKeyboardButton("🗑 Удалить подарок", callback_data="admin_delete_gift"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+
+# ============================================================
+# ДОБАВЛЕНИЕ ПОДАРКА
+# ============================================================
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_add_gift" and call.from_user.id == ADMIN_ID)
+def add_gift_step_name(call):
+    admin_mode[call.from_user.id] = {"step": "add_gift_name"}
+    bot.send_message(
+        call.message.chat.id,
+        "🎁 Введите название подарка.\n\n"
+        "Можно использовать текст, эмодзи и стикеры.\n"
+        "Пример: 🧸 Мишки\n\n"
+        "Для отмены напишите /cancel"
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.message_handler(
+    func=lambda m: m.from_user.id == ADMIN_ID and admin_mode.get(m.from_user.id, {}).get("step") == "add_gift_name")
+def add_gift_step_price(message):
+    gift_name = message.text.strip()
+
+    if gift_name == "/cancel":
+        del admin_mode[message.from_user.id]
+        bot.send_message(message.chat.id, "❌ Добавление подарка отменено")
+        return
+
+    admin_mode[message.from_user.id] = {
+        "step": "add_gift_price",
+        "gift_name": gift_name
+    }
+
+    bot.send_message(
+        message.chat.id,
+        f"💰 Введите стоимость подарка в Telegram Stars:\n\n"
+        f"🎁 {gift_name}\n\n"
+        f"Пример: 15"
+    )
+
+
+@bot.message_handler(
+    func=lambda m: m.from_user.id == ADMIN_ID and admin_mode.get(m.from_user.id, {}).get("step") == "add_gift_price")
+def add_gift_step_save(message):
+    try:
+        price = int(message.text.strip())
+        if price <= 0:
+            bot.send_message(message.chat.id, "❌ Цена должна быть больше 0")
+            return
+    except ValueError:
+        bot.send_message(message.chat.id, "❌ Введите число (целое количество Telegram Stars)")
+        return
+
+    mode = admin_mode[message.from_user.id]
+    gift_name = mode.get("gift_name")
+
+    # Генерируем уникальный ключ для подарка
+    gift_key = f"gift_{int(time.time())}_{len(data.get('gift_items', {}))}"
+
+    if "gift_items" not in data:
+        data["gift_items"] = {}
+
+    data["gift_items"][gift_key] = {
+        "name": gift_name,
+        "price": price
+    }
+    save_data()
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ Подарок добавлен!\n\n"
+        f"🎁 {gift_name}\n"
+        f"💰 Цена: {price}⭐️\n"
+        f"🆔 ID: {gift_key}"
+    )
+
+    del admin_mode[message.from_user.id]
+    manage_gifts_menu(message)
+
+
+# ============================================================
+# ИЗМЕНЕНИЕ ЦЕНЫ ПОДАРКА
+# ============================================================
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_edit_gift_price" and call.from_user.id == ADMIN_ID)
+def edit_gift_select(call):
+    gifts = data.get("gift_items", {})
+    if not gifts:
+        bot.answer_callback_query(call.id, "❌ Нет добавленных подарков", show_alert=True)
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for key, gift in gifts.items():
+        markup.add(types.InlineKeyboardButton(
+            f"✏️ {gift['name']} — {gift['price']}⭐️",
+            callback_data=f"edit_gift_{key}"
+        ))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="back_to_gift_menu"))
+
+    bot.edit_message_text(
+        "Выберите подарок для изменения цены:",
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=markup
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("edit_gift_") and call.from_user.id == ADMIN_ID)
+def edit_gift_price_start(call):
+    gift_key = call.data.replace("edit_gift_", "")
+    gift = data.get("gift_items", {}).get(gift_key)
+
+    if not gift:
+        bot.answer_callback_query(call.id, "❌ Подарок не найден")
+        return
+
+    admin_mode[call.from_user.id] = {
+        "step": "edit_gift_price",
+        "gift_key": gift_key,
+        "gift_name": gift["name"]
+    }
+
+    bot.send_message(
+        call.message.chat.id,
+        f"🎁 {gift['name']}\n"
+        f"💰 Текущая цена: {gift['price']}⭐️\n\n"
+        f"Введите новую цену в Telegram Stars:"
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.message_handler(
+    func=lambda m: m.from_user.id == ADMIN_ID and admin_mode.get(m.from_user.id, {}).get("step") == "edit_gift_price")
+def edit_gift_price_save(message):
+    try:
+        new_price = int(message.text.strip())
+        if new_price <= 0:
+            bot.send_message(message.chat.id, "❌ Цена должна быть больше 0")
+            return
+    except ValueError:
+        bot.send_message(message.chat.id, "❌ Введите число")
+        return
+
+    mode = admin_mode[message.from_user.id]
+    gift_key = mode.get("gift_key")
+    gift_name = mode.get("gift_name")
+
+    if "gift_items" not in data:
+        data["gift_items"] = {}
+
+    if gift_key in data["gift_items"]:
+        data["gift_items"][gift_key]["price"] = new_price
+        save_data()
+        bot.send_message(
+            message.chat.id,
+            f"✅ Цена изменена!\n\n"
+            f"🎁 {gift_name}\n"
+            f"💰 Новая цена: {new_price}⭐️"
+        )
+    else:
+        bot.send_message(message.chat.id, "❌ Подарок не найден")
+
+    del admin_mode[message.from_user.id]
+    manage_gifts_menu(message)
+
+
+# ============================================================
+# УДАЛЕНИЕ ПОДАРКА
+# ============================================================
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_delete_gift" and call.from_user.id == ADMIN_ID)
+def delete_gift_select(call):
+    gifts = data.get("gift_items", {})
+    if not gifts:
+        bot.answer_callback_query(call.id, "❌ Нет добавленных подарков", show_alert=True)
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for key, gift in gifts.items():
+        markup.add(types.InlineKeyboardButton(
+            f"🗑 {gift['name']} — {gift['price']}⭐️",
+            callback_data=f"delete_gift_{key}"
+        ))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="back_to_gift_menu"))
+
+    bot.edit_message_text(
+        "Выберите подарок для удаления:",
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=markup
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("delete_gift_") and call.from_user.id == ADMIN_ID)
+def delete_gift_confirm(call):
+    gift_key = call.data.replace("delete_gift_", "")
+    gift = data.get("gift_items", {}).get(gift_key)
+
+    if not gift:
+        bot.answer_callback_query(call.id, "❌ Подарок не найден")
+        return
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton("✅ Да, удалить", callback_data=f"confirm_delete_gift_{gift_key}"),
+        types.InlineKeyboardButton("❌ Нет, отмена", callback_data="back_to_gift_menu")
+    )
+
+    bot.edit_message_text(
+        f"⚠️ <b>Удалить подарок?</b>\n\n"
+        f"🎁 {gift['name']}\n"
+        f"💰 Цена: {gift['price']}⭐️\n\n"
+        f"Это действие нельзя отменить.",
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("confirm_delete_gift_") and call.from_user.id == ADMIN_ID)
+def delete_gift_final(call):
+    gift_key = call.data.replace("confirm_delete_gift_", "")
+    gift = data.get("gift_items", {}).get(gift_key)
+
+    if gift:
+        del data["gift_items"][gift_key]
+        save_data()
+        bot.edit_message_text(
+            f"✅ Подарок {gift['name']} удален",
+            call.message.chat.id,
+            call.message.message_id
+        )
+    else:
+        bot.edit_message_text("❌ Подарок не найден", call.message.chat.id, call.message.message_id)
+
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "back_to_gift_menu" and call.from_user.id == ADMIN_ID)
+def back_to_gift_menu(call):
+    manage_gifts_menu(call.message)
+    bot.answer_callback_query(call.id)
+
+# ----------------------------
+# обробник кнопки блокування країн
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "🌍 Блокировка стран")
+def blocked_countries_menu(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    blocked = data.get("blocked_countries", [])
+
+    text = "🌍 <b>Блокировка по странам</b>\n\n"
+    if blocked:
+        text += "<b>Заблокированные коды:</b>\n"
+        for code in blocked:
+            country_name = {
+                "ru": "Россия 🇷🇺",
+                "ua": "Украина 🇺🇦",
+                "by": "Беларусь 🇧🇾",
+                "kz": "Казахстан 🇰🇿",
+                "us": "США 🇺🇸",
+                "gb": "Великобритания 🇬🇧",
+                "de": "Германия 🇩🇪",
+                "fr": "Франция 🇫🇷",
+                "pl": "Польша 🇵🇱",
+                "tr": "Турция 🇹🇷",
+                "in": "Индия 🇮🇳",
+                "cn": "Китай 🇨🇳",
+                "jp": "Япония 🇯🇵",
+                "kr": "Корея 🇰🇷",
+                "br": "Бразилия 🇧🇷",
+                "it": "Италия 🇮🇹",
+                "es": "Испания 🇪🇸",
+                "nl": "Нидерланды 🇳🇱",
+                "cz": "Чехия 🇨🇿",
+                "sk": "Словакия 🇸🇰",
+                "lt": "Литва 🇱🇹",
+                "lv": "Латвия 🇱🇻",
+                "ee": "Эстония 🇪🇪",
+                "md": "Молдова 🇲🇩",
+                "ge": "Грузия 🇬🇪",
+                "am": "Армения 🇦🇲",
+                "az": "Азербайджан 🇦🇿",
+                "uz": "Узбекистан 🇺🇿",
+                "kg": "Киргизия 🇰🇬",
+                "tj": "Таджикистан 🇹🇯",
+                "tm": "Туркменистан 🇹🇲",
+            }.get(code, f"Неизвестно ({code})")
+            text += f"• {country_name}\n"
+    else:
+        text += "Нет заблокированных стран\n"
+
+    text += f"\n📝 Сообщение при блокировке:\n<i>{data.get('blocked_message', 'Не задано')}</i>"
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Добавить страну", callback_data="block_country_add"),
+        types.InlineKeyboardButton("🗑 Удалить страну", callback_data="block_country_remove"),
+        types.InlineKeyboardButton("✏️ Изменить сообщение", callback_data="block_country_msg"),
+        types.InlineKeyboardButton("🚫 Заблокировать арабские и индийские", callback_data="block_arabic_indian"),
+        # ← ДОДАТИ
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+# ----------------------------
+# callback-обробники блокування крахн
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "block_country_add")
+def block_country_add_start(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    admin_mode[call.from_user.id] = {"step": "block_country_add"}
+
+    text = (
+        "Введите код страны для блокировки:\n\n"
+        "Примеры кодов:\n"
+        "ru - Россия\n"
+        "ua - Украина\n"
+        "by - Беларусь\n"
+        "kz - Казахстан\n"
+        "us - США\n"
+        "de - Германия\n\n"
+        "Можно ввести несколько через запятую:\n"
+        "ru, ua, by"
+    )
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅ Отмена", callback_data="sp_back"))
+
+    bot.send_message(call.message.chat.id, text, reply_markup=markup)
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "block_arabic_indian")
+def block_arabic_indian(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    # Список арабських та індійських мов
+    languages = ["ar", "hi", "bn", "te", "mr", "ta", "ur", "gu", "kn", "ml", "pa", "or"]
+
+    blocked = data.get("blocked_countries", [])
+    added = []
+
+    for lang in languages:
+        if lang not in blocked:
+            blocked.append(lang)
+            added.append(lang)
+
+    data["blocked_countries"] = blocked
+    save_data()
+
+    text = "✅ Заблокированы языки:\n\n"
+    lang_names = {
+        "ar": "🇸🇦 Арабский",
+        "hi": "🇮🇳 Хинди",
+        "bn": "🇧🇩 Бенгальский",
+        "te": "🇮🇳 Телугу",
+        "mr": "🇮🇳 Маратхи",
+        "ta": "🇮🇳 Тамильский",
+        "ur": "🇵🇰 Урду",
+        "gu": "🇮🇳 Гуджарати",
+        "kn": "🇮🇳 Каннада",
+        "ml": "🇮🇳 Малаялам",
+        "pa": "🇮🇳 Панджаби",
+        "or": "🇮🇳 Ория"
+    }
+
+    for lang in added:
+        text += f"• {lang_names.get(lang, lang)}\n"
+
+    bot.edit_message_text(
+        text,
+        call.message.chat.id,
+        call.message.message_id,
+        parse_mode="HTML"
+    )
+
+    bot.answer_callback_query(call.id, "✅ Готово!")
+
+@bot.callback_query_handler(func=lambda call: call.data == "block_country_remove")
+def block_country_remove_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    blocked = data.get("blocked_countries", [])
+    if not blocked:
+        bot.answer_callback_query(call.id, "Нет заблокированных стран", show_alert=True)
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for code in blocked:
+        markup.add(types.InlineKeyboardButton(f"❌ {code}", callback_data=f"block_remove_{code}"))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.send_message(call.message.chat.id, "Выберите страну для разблокировки:", reply_markup=markup)
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("block_remove_"))
+def block_country_remove_confirm(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    code = call.data.replace("block_remove_", "")
+    blocked = data.get("blocked_countries", [])
+
+    if code in blocked:
+        blocked.remove(code)
+        data["blocked_countries"] = blocked
+        save_data()
+        bot.edit_message_text(
+            f"✅ Страна с кодом {code} разблокирована",
+            call.message.chat.id,
+            call.message.message_id
+        )
+
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "block_country_msg")
+def block_country_msg_start(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    admin_mode[call.from_user.id] = {"step": "block_country_msg"}
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅ Отмена", callback_data="sp_back"))
+
+    bot.send_message(
+        call.message.chat.id,
+        f"Текущее сообщение:\n<i>{data.get('blocked_message', 'Не задано')}</i>\n\n"
+        "Введите новое сообщение для заблокированных пользователей:",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+    bot.answer_callback_query(call.id)
+
+
+# ----------------------------
+# обробник зміни нагород за рефа
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "💰 Реферальная награда")
+def referral_reward_menu(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    current_reward = data.get("referral_reward", 2.5)
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("✏️ Изменить награду", callback_data="change_referral_reward"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(
+        message.chat.id,
+        f"💰 <b>Реферальная награда</b>\n\n"
+        f"Текущая награда: <b>{current_reward}⭐️</b> за реферала\n\n"
+        f"Награда начисляется после того, как реферал пройдёт капчу и подпишется на спонсоров.",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+# ----------------------------
+# callback-обробник
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "change_referral_reward")
+def change_referral_reward_start(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    admin_mode[call.from_user.id] = {"step": "change_referral_reward"}
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅ Отмена", callback_data="sp_back"))
+
+    current_reward = data.get("referral_reward", 2.5)
+
+    bot.send_message(
+        call.message.chat.id,
+        f"💰 Текущая награда: <b>{current_reward}⭐️</b>\n\n"
+        f"Введите новую сумму награды за реферала:\n"
+        f"Например: 3.0",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+    bot.answer_callback_query(call.id)
+
+
+# ----------------------------
+# обробка створення промокодів
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "🎟 Промокоды")
+def promocodes_menu(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    promocodes = data.get("promocodes", {})
+    count = len(promocodes)
+
+    text = f"🎟 <b>Управление промокодами</b>\n\nАктивных промокодов: {count}\n"
+    if count > 0:
+        text += "\n<b>Список:</b>\n"
+        for code, promo in promocodes.items():
+            text += f"• {code}: {promo['reward']}⭐️ ({promo['uses']}/{promo['max_uses']})\n"
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Создать промокод", callback_data="create_promo_start"),
+        types.InlineKeyboardButton("🗑 Удалить промокод", callback_data="delete_promo_start"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "create_promo_start")
+def create_promo_callback(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    admin_mode[call.from_user.id] = {"step": "create_promo"}
+    bot.send_message(call.message.chat.id, "Введите промокод, награду и лимит через пробел\nНапример:\nTEST 100 10")
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "delete_promo_start")
+def delete_promo_callback(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    promocodes = data.get("promocodes", {})
+    if not promocodes:
+        bot.answer_callback_query(call.id, "❌ Активных промокодов нет", show_alert=True)
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for code, promo in promocodes.items():
+        uses = promo.get("uses", 0)
+        max_uses = promo.get("max_uses", 1)
+        markup.add(types.InlineKeyboardButton(
+            f"{code} ({uses}/{max_uses})",
+            callback_data=f"deletepromo_{code}"
+        ))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.send_message(call.message.chat.id, "🗑 Выберите промокод для удаления:", reply_markup=markup)
+    bot.answer_callback_query(call.id)
+
+
+
+
+
+# ----------------------------
+# ВИДАЛЕННЯ ПРОМОКОДУ
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data.startswith("deletepromo_"))
+def delete_promocode_callback(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    code = call.data.replace("deletepromo_", "")
+
+    if code in data["promocodes"]:
+        del data["promocodes"][code]
+        save_data()
+
+        bot.edit_message_text(
+            f"✅ Промокод <code>{code}</code> удалён",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="HTML"
+        )
+    else:
+        bot.answer_callback_query(
+            call.id,
+            "❌ Промокод уже удалён"
+        )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "add_task_start")
+def add_task_callback(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    admin_mode[call.from_user.id] = {"step": "add_task_text"}
+    bot.send_message(
+        call.message.chat.id,
+        "📝 Введите текст сообщения для задания:\n\n"
+        "Это будет показано пользователю.\n"
+        "Награда и статистика добавятся автоматически."
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "delete_task_menu")
+def delete_task_callback(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    tasks = data.get("tasks", [])
+    if not tasks:
+        bot.answer_callback_query(call.id, "❌ Заданий нет", show_alert=True)
+        return
+
+    text = "📋 Список заданий:\n\n"
+    for i, task in enumerate(tasks):
+        uses = task.get("uses", 0)
+        max_uses = task.get("max_uses", "∞")
+        text += f"{i + 1}. {task.get('channel_name', 'Канал')}\n💰 {task['reward']}⭐️ | 📊 {uses}/{max_uses}\n\n"
+    text += "✏️ Введите номер задания для удаления"
+
+    admin_mode[call.from_user.id] = {"step": "delete_task"}
+    bot.send_message(call.message.chat.id, text)
+    bot.answer_callback_query(call.id)
+
+
+# ----------------------------
+# обробник кнопки "Задачи"
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "📝 Задачи")
+def tasks_menu(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    tasks = data.get("tasks", [])
+    count = len(tasks)
+
+    app_channels = data.get("application_channels", [])
+    app_count = len(app_channels)
+
+    text = f"📝 <b>Управление задачами</b>\n\nВсего задач: {count}\nКаналов с заявками: {app_count}\n"
+    if count > 0:
+        text += "\n<b>Список задач:</b>\n"
+        for i, task in enumerate(tasks, 1):
+            uses = task.get("uses", 0)
+            max_uses = task.get("max_uses", "∞")
+            text += f"{i}. {task.get('channel_name', 'Канал')}: {task['reward']}⭐️ ({uses}/{max_uses})\n"
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Добавить задание", callback_data="add_task_start"),
+        types.InlineKeyboardButton("🗑 Удалить задание", callback_data="delete_task_menu"),
+        types.InlineKeyboardButton("📋 Каналы с заявками", callback_data="application_channels_menu"),  # ← ДОДАТИ
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+#обробник
+@bot.callback_query_handler(func=lambda call: call.data == "application_channels_menu")
+def application_channels_menu(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    app_channels = data.get("application_channels", [])
+
+    text = f"📋 <b>Каналы с заявками (для задач)</b>\n\nВсего: {len(app_channels)}\n"
+    if app_channels:
+        for i, ch in enumerate(app_channels, 1):
+            text += f"{i}. {ch['name']} ({ch['id']})\n"
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Добавить канал с заявкой", callback_data="add_application_channel"),
+        types.InlineKeyboardButton("🗑 Удалить канал с заявкой", callback_data="delete_application_channel"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(call.message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+    bot.answer_callback_query(call.id)
+
+#додавання або видалення каналів з заявками
+@bot.callback_query_handler(func=lambda call: call.data == "add_application_channel")
+def add_application_channel_start(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    admin_mode[call.from_user.id] = {"step": "add_application_channel"}
+    bot.send_message(
+        call.message.chat.id,
+        "📢 Введите ID или @username канала для заявки:\n\n"
+        "• Для публичного: @username или https://t.me/username\n"
+        "• Для приватного: ID канала (например: -1001234567890)"
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "delete_application_channel")
+def delete_application_channel_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    app_channels = data.get("application_channels", [])
+    if not app_channels:
+        bot.answer_callback_query(call.id, "Нет каналов с заявками", show_alert=True)
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for i, ch in enumerate(app_channels):
+        markup.add(types.InlineKeyboardButton(
+            f"❌ {ch['name']}",
+            callback_data=f"app_del_{i}"
+        ))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.send_message(call.message.chat.id, "Выберите канал для удаления:", reply_markup=markup)
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("app_del_"))
+def delete_application_channel_confirm(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    index = int(call.data.replace("app_del_", ""))
+    app_channels = data.get("application_channels", [])
+
+    if 0 <= index < len(app_channels):
+        removed = app_channels.pop(index)
+        data["application_channels"] = app_channels
+        save_data()
+        bot.edit_message_text(
+            f"✅ Канал {removed['name']} удалён из заявок",
+            call.message.chat.id,
+            call.message.message_id
+        )
+
+    bot.answer_callback_query(call.id)
+
+
+# ----------------------------
+# Розсилка
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "📢 Рассылка")
+def mailing_start(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    admin_mode[message.from_user.id] = {"step": "mailing_text"}
+    bot.send_message(
+        message.chat.id,
+        "✉️ Введите текст рассылки (HTML поддерживается)\n\n"
+        "<b>Жирный</b>\n"
+        "<a href='https://t.me'>Ссылка</a>"
+    )
+
+@bot.message_handler(content_types=['text', 'photo'], func=lambda m: admin_mode.get(m.from_user.id, {}).get("step") == "mailing_text")
+def mailing_get_text(message):
+    state = {}
+    if message.content_type == "photo":
+        state["photo"] = message.photo[-1].file_id
+        state["text"] = message.caption or ""
+    else:
+        state["text"] = message.text
+    admin_mode[message.from_user.id] = {
+        "step": "buttons",
+        **state
+    }
+    bot.send_message(
+        message.chat.id,
+        "🔘 Теперь введите кнопки:\n\n"
+        "Текст - https://link\n"
+        "Или 0 — без кнопок"
+    )
+
+@bot.message_handler(func=lambda m: admin_mode.get(m.from_user.id, {}).get("step") == "buttons")
+def mailing_buttons(message):
+    state = admin_mode.get(message.from_user.id, {})
+    markup = None
+    if message.text != "0":
+        markup = types.InlineKeyboardMarkup()
+        for line in message.text.split("\n"):
+            if " - " in line:
+                text, url = line.split(" - ", 1)
+                markup.add(types.InlineKeyboardButton(text.strip(), url=url.strip()))
+    state["markup"] = markup
+    state["step"] = "confirm"
+    # Прев'ю
+    if "photo" in state:
+        bot.send_photo(message.chat.id, state["photo"], caption=state["text"], parse_mode="HTML", reply_markup=markup)
+    else:
+        bot.send_message(message.chat.id, state["text"], parse_mode="HTML", reply_markup=markup)
+    confirm = types.InlineKeyboardMarkup()
+    confirm.row(
+        types.InlineKeyboardButton("✅ Отправить", callback_data="send_mail"),
+        types.InlineKeyboardButton("❌ Отменить", callback_data="cancel_mail")
+    )
+    bot.send_message(message.chat.id, "Подтвердить рассылку?", reply_markup=confirm)
+
+@bot.callback_query_handler(func=lambda call: call.data in ["send_mail", "cancel_mail"])
+def mailing_confirm(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    if call.data == "cancel_mail":
+        admin_mode.pop(call.from_user.id, None)
+        bot.send_message(call.message.chat.id, "❌ Отменено")
+        return
+    state = admin_mode.get(call.from_user.id, {})
+    success = 0
+    failed = 0
+    for uid in data["users"]:
+        try:
+            uid = int(uid)
+            if "photo" in state:
+                bot.send_photo(uid, state["photo"], caption=state["text"], parse_mode="HTML",
+                               reply_markup=state.get("markup"))
+            else:
+                bot.send_message(uid, state["text"], parse_mode="HTML", reply_markup=state.get("markup"))
+            success += 1
+        except:
+            failed += 1
+
+    bot.send_message(call.message.chat.id, f"✅ Рассылка завершена\n\n✔️ {success}\n❌ {failed}")
+    admin_mode.pop(call.from_user.id, None)
+
+# ----------------------------
+# Статистика
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "📊 Статистика")
+def show_stats(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    users_count = len(data["users"])
+    total_balance = sum(data["balances"].values())
+    bot.send_message(
+        message.chat.id,
+        f"📊 Статистика:\n\n👤 Пользователей: {users_count}\n💰 Всего ⭐️: {total_balance}"
+    )
+
+# ----------------------------
+# Обробник кнопки пошуку користувача
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "🔍 Поиск пользователя")
+def search_user_start(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    admin_mode[message.from_user.id] = {"step": "search_user"}
+
+    markup = types.InlineKeyboardMarkup()
+    markup.row(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.send_message(
+        message.chat.id,
+        "🔍 *Поиск пользователя*\n\n"
+        "Введите ID пользователя или @username:",
+        reply_markup=markup,
+        parse_mode="Markdown"
+    )
+
+# ----------------------------
+# обробник відкладені повідомлення
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "⏰ Отложенные сообщения")
+def delayed_messages_menu(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    messages = data.get("delayed_messages", [])
+
+    text = f"⏰ <b>Отложенные сообщения</b>\n\n"
+    text += f"Всего сообщений: {len(messages)}\n\n"
+
+    if messages:
+        text += "<b>Список:</b>\n"
+        for i, msg in enumerate(messages, 1):
+            text += f"{i}. Задержка: {msg['delay']} сек | Текст: {msg['text'][:50]}...\n"
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("➕ Добавить сообщение", callback_data="delayed_add"),
+        types.InlineKeyboardButton("📋 Показать список", callback_data="delayed_list"),
+        types.InlineKeyboardButton("🗑 Удалить сообщение", callback_data="delayed_delete"),
+        types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back")
+    )
+
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+# ----------------------------
+# обробник для фото для відкладених повідомлень
+# ----------------------------
+@bot.message_handler(content_types=['photo'], func=lambda m: admin_mode.get(m.from_user.id, {}).get("step") == "add_delayed_photo")
+def delayed_photo_handler(message):
+    admin_actions_text(message)
+
+
+# ----------------------------
+# Додавання відкладеного повідомлення
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "delayed_add")
+def delayed_add_start(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+    admin_mode[call.from_user.id] = {"step": "add_delayed_delay"}
+    bot.send_message(
+        call.message.chat.id,
+        "⏰ Введите задержку в секундах (через сколько отправить сообщение после /start):\n"
+        "Например: 10"
+    )
+
+
+# Список відкладених повідомлень
+@bot.callback_query_handler(func=lambda call: call.data == "delayed_list")
+def delayed_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    messages = data.get("delayed_messages", [])
+    if not messages:
+        bot.answer_callback_query(call.id, "Нет отложенных сообщений", show_alert=True)
+        return
+
+    text = "📋 <b>Список отложенных сообщений:</b>\n\n"
+    for i, msg in enumerate(messages, 1):
+        text += f"<b>#{i}</b>\n"
+        text += f"⏰ Задержка: {msg['delay']} сек\n"
+        text += f"📷 Фото: {'Да' if msg.get('photo') else 'Нет'}\n"
+        text += f"🔘 Кнопок: {len(msg.get('buttons', []))}\n"
+        preview = msg['text'][:80] + "..." if len(msg['text']) > 80 else msg['text']
+        text += f"📝 Текст: {preview}\n\n"
+
+    bot.send_message(call.message.chat.id, text, parse_mode="HTML")
+    bot.answer_callback_query(call.id)
+
+
+
+# Видалення відкладеного повідомлення
+@bot.callback_query_handler(func=lambda call: call.data == "delayed_delete")
+def delayed_delete_list(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    messages = data.get("delayed_messages", [])
+    if not messages:
+        bot.answer_callback_query(call.id, "Нет сообщений для удаления", show_alert=True)
+        return
+
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for i, msg in enumerate(messages):
+        preview = msg['text'][:30] + "..." if len(msg['text']) > 30 else msg['text']
+        markup.add(types.InlineKeyboardButton(
+            f"❌ #{i + 1}: {preview} ({msg['delay']}с)",
+            callback_data=f"delayed_del_{i}"
+        ))
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.send_message(call.message.chat.id, "Выберите сообщение для удаления:", reply_markup=markup)
+    bot.answer_callback_query(call.id)
+
+
+# Підтвердження видалення
+@bot.callback_query_handler(func=lambda call: call.data.startswith("delayed_del_"))
+def delayed_confirm_delete(call):
+    if call.from_user.id != ADMIN_ID:
+        return
+
+    index = int(call.data.replace("delayed_del_", ""))
+    messages = data.get("delayed_messages", [])
+
+    if 0 <= index < len(messages):
+        removed = messages.pop(index)
+        data["delayed_messages"] = messages
+        save_data()
+        bot.edit_message_text(
+            f"✅ Сообщение удалено (задержка: {removed['delay']}с)",
+            call.message.chat.id,
+            call.message.message_id
+        )
+
+    bot.answer_callback_query(call.id)
+
+
+# ----------------------------
+# Загальний обробник дій адміна (промокоди, завдання)
+# ----------------------------
+@bot.message_handler(
+    func=lambda m: m.from_user.id in admin_mode and m.text not in ["⚙️ Админ панель", "👤 Профиль", "📋 Задания",
+                                                                   "💸 Заработать ⭐️", "🎁 Вывести ⭐️", "🔗 Спецссылки",
+                                                                   "🧸 Мишки", "🔍 Поиск пользователя", "📢 Спонсоры",
+                                                                   "⏰ Отложенные сообщения", "💰 Реферальная награда",
+                                                                   "🎟 Промокоды", "📝 Задачи", "🌍 Блокировка стран", "⬅️ Назад"])
+
+
+
+def admin_actions_text(message):
+    mode = admin_mode[message.from_user.id]
+    step = mode.get("step")
+    if step == "create_promo":
+        try:
+            code, amount, max_uses = message.text.split()
+            amount = float(amount)
+            max_uses = int(max_uses)
+            data["promocodes"][code.upper()] = {
+                "reward": amount,
+                "uses": 0,
+                "max_uses": max_uses
+            }
+            save_data()
+            bot.send_message(message.chat.id,
+                             f"✅ Промокод создан\nКод: {code}\nНаграда: {amount}⭐️\nЛимит: {max_uses}")
+        except:
+            bot.send_message(message.chat.id, "❌ Формат: CODE 100 10")
+        del admin_mode[message.from_user.id]
+
+
+    elif step == "set_sponsor_limit":
+
+        try:
+
+            limit = int(message.text.strip())
+
+            if limit < 0:
+                bot.send_message(message.chat.id, "❌ Лимит не может быть отрицательным")
+
+                return
+
+            channel_id = mode.get("channel_id")
+
+            if "sponsor_limits" not in data:
+                data["sponsor_limits"] = {}
+
+            data["sponsor_limits"][channel_id] = limit
+
+            save_data()
+
+            bot.send_message(
+
+                message.chat.id,
+
+                f"✅ Для канала {channel_id} установлен лимит: {limit if limit > 0 else 'безлимит'}"
+
+            )
+
+        except:
+
+            bot.send_message(message.chat.id, "❌ Введите число")
+
+        del admin_mode[message.from_user.id]
+
+    elif step == "add_application_channel":
+        channel_input = message.text.strip()
+
+        if channel_input.startswith("-100") or channel_input.lstrip("-").isdigit():
+            channel_id = channel_input
+            try:
+                chat = bot.get_chat(channel_id)
+                channel_name = chat.title or "Канал"
+                channel_link = chat.invite_link or f"https://t.me/c/{str(channel_id)[4:]}"
+            except:
+                channel_name = "Канал"
+                channel_link = channel_input
+        else:
+            if "t.me/" in channel_input:
+                channel_username = "@" + channel_input.split("/")[-1]
+            else:
+                channel_username = channel_input
+            channel_id = channel_username
+            try:
+                chat = bot.get_chat(channel_username)
+                channel_name = chat.title
+                channel_link = f"https://t.me/{channel_username.replace('@', '')}"
+            except:
+                bot.send_message(message.chat.id, "❌ Канал не найден")
+                del admin_mode[message.from_user.id]
+                return
+
+        if "application_channels" not in data:
+            data["application_channels"] = []
+
+        data["application_channels"].append({
+            "id": channel_id,
+            "name": channel_name,
+            "link": channel_link
+        })
+        save_data()
+
+        bot.send_message(
+            message.chat.id,
+            f"✅ Канал {channel_name} добавлен в список заявок!"
+        )
+        del admin_mode[message.from_user.id]
+
+
+
+
+
+    elif step == "delete_promo":
+        code = message.text.upper()
+        if code in data["promocodes"]:
+            del data["promocodes"][code]
+            save_data()
+            bot.send_message(message.chat.id, f"✅ Промокод {code} удалён")
+        else:
+            bot.send_message(message.chat.id, "❌ Промокод не найден")
+        del admin_mode[message.from_user.id]
+
+
+
+
+    elif step == "block_country_add":
+        codes = message.text.strip().replace(" ", "").split(",")
+        blocked = data.get("blocked_countries", [])
+        added = []
+
+        for code in codes:
+            code = code.strip().lower()
+            if len(code) == 2 and code not in blocked:
+                blocked.append(code)
+                added.append(code)
+
+        data["blocked_countries"] = blocked
+        save_data()
+
+        if added:
+            bot.send_message(message.chat.id, f"✅ Добавлены коды: {', '.join(added)}")
+        else:
+            bot.send_message(message.chat.id, "❌ Все коды уже добавлены или неверный формат")
+
+        del admin_mode[message.from_user.id]
+
+    elif step == "block_country_msg":
+        new_msg = message.text.strip()
+        data["blocked_message"] = new_msg
+        save_data()
+        bot.send_message(message.chat.id, f"✅ Сообщение изменено:\n<i>{new_msg}</i>", parse_mode="HTML")
+        del admin_mode[message.from_user.id]
+
+
+    elif step == "change_referral_reward":
+        try:
+            new_reward = float(message.text.strip())
+            if new_reward < 0:
+                bot.send_message(message.chat.id, "❌ Награда не может быть отрицательной")
+                del admin_mode[message.from_user.id]
+                return
+
+            old_reward = data.get("referral_reward", 2.5)
+            data["referral_reward"] = new_reward
+            save_data()
+
+            bot.send_message(
+                message.chat.id,
+                f"✅ <b>Реферальная награда изменена!</b>\n\n"
+                f"Старая: {old_reward}⭐️\n"
+                f"Новая: <b>{new_reward}⭐️</b>",
+                parse_mode="HTML"
+            )
+        except ValueError:
+            bot.send_message(message.chat.id, "❌ Введите число")
+
+        del admin_mode[message.from_user.id]
+
+
+
+
+    elif step == "add_task_text":
+        text = message.text
+        admin_mode[message.from_user.id] = {
+            "step": "add_task_max_uses",
+            "text": text
+        }
+        bot.send_message(
+            message.chat.id,
+            "📊 Введите количество выполнений (лимит):\n"
+            "Например: 50\n"
+            "Или 0 для неограниченного"
+        )
+
+    elif step == "add_task_max_uses":
+        text = mode.get("text")
+        try:
+            max_uses = int(message.text.strip())
+            if max_uses < 0:
+                max_uses = 999999
+        except:
+            bot.send_message(message.chat.id, "❌ Введите число")
+            return
+
+        admin_mode[message.from_user.id] = {
+            "step": "add_task_reward",
+            "text": text,
+            "max_uses": max_uses
+        }
+        bot.send_message(
+            message.chat.id,
+            "💰 Введите награду за задание (в звёздах):\n"
+            "Например: 1.5"
+        )
+
+
+    elif step == "add_task_reward":
+
+        text = mode.get("text")
+
+        max_uses = mode.get("max_uses")
+
+        try:
+
+            reward = float(message.text.strip())
+
+            if reward <= 0:
+                bot.send_message(message.chat.id, "❌ Награда должна быть больше 0")
+
+                return
+
+        except:
+
+            bot.send_message(message.chat.id, "❌ Введите число")
+
+            return
+
+        admin_mode[message.from_user.id] = {
+
+            "step": "add_task_check_channel",
+
+            "text": text,
+
+            "max_uses": max_uses,
+
+            "reward": reward
+
+        }
+
+        bot.send_message(
+
+            message.chat.id,
+
+            "🔍 Введите ID или @username канала для проверки подписки:\n\n"
+
+            "• Для публичного: @username или https://t.me/username\n"
+
+            "• Для приватного: -1001234567890\n\n"
+
+            "Это канал, на который пользователь должен быть подписан,\n"
+
+            "чтобы выполнить задание."
+
+        )
+
+
+    elif step == "add_task_check_channel":
+
+        text = mode.get("text")
+
+        max_uses = mode.get("max_uses")
+
+        reward = mode.get("reward")
+
+        check_input = message.text.strip()
+
+        # Визначаємо ID каналу для перевірки
+
+        if check_input.startswith("-100") or check_input.lstrip("-").isdigit():
+
+            check_id = check_input
+
+            try:
+
+                chat = bot.get_chat(check_id)
+
+                check_name = chat.title or "Приватный канал"
+
+            except:
+
+                check_name = "Приватный канал"
+
+        elif check_input.startswith("@"):
+
+            check_id = check_input
+
+            try:
+
+                chat = bot.get_chat(check_id)
+
+                check_name = chat.title or check_id
+
+            except:
+
+                check_name = check_id
+
+        elif "t.me/" in check_input:
+
+            check_id = "@" + check_input.split("/")[-1]
+
+            try:
+
+                chat = bot.get_chat(check_id)
+
+                check_name = chat.title or check_id
+
+            except:
+
+                check_name = check_id
+
+        else:
+
+            check_id = "@" + check_input
+
+            try:
+
+                chat = bot.get_chat(check_id)
+
+                check_name = chat.title or check_id
+
+            except:
+
+                check_name = check_id
+
+        admin_mode[message.from_user.id] = {
+
+            "step": "add_task_link",
+
+            "text": text,
+
+            "max_uses": max_uses,
+
+            "reward": reward,
+
+            "channel_id": check_id,
+
+            "channel_name": check_name
+
+        }
+
+        bot.send_message(
+
+            message.chat.id,
+
+            f"✅ Канал для проверки: {check_name} ({check_id})\n\n"
+
+            f"🔗 Теперь введите ссылку для кнопки «Перейти»:\n\n"
+
+            f"Это может быть другое посилання, отличное от канала проверки.\n"
+
+            f"Например: https://t.me/+приватное_приглашение\n"
+
+            f"Или введите то же самое, что и для проверки."
+
+        )
+
+
+    elif step == "add_task_link":
+
+        text = mode.get("text")
+
+        max_uses = mode.get("max_uses")
+
+        reward = mode.get("reward")
+
+        channel_id = mode.get("channel_id")
+
+        channel_name = mode.get("channel_name")
+
+        channel = message.text.strip()
+
+        # Визначаємо посилання для кнопки
+
+        if channel.startswith("-100") or channel.lstrip("-").isdigit():
+
+            clean_id = channel.replace("-100", "")
+
+            channel_link = f"https://t.me/c/{clean_id}"
+
+            try:
+
+                chat = bot.get_chat(channel)
+
+                if chat.invite_link:
+                    channel_link = chat.invite_link
+
+            except:
+
+                pass
+
+        elif "t.me/" in channel:
+
+            channel_link = channel
+
+        elif channel.startswith("@"):
+
+            channel_link = f"https://t.me/{channel.replace('@', '')}"
+
+        else:
+
+            channel_link = f"https://t.me/{channel}"
+
+        # Перевіряємо, чи посилання валідне
+
+        if not channel_link.startswith("http"):
+            channel_link = "https://" + channel_link if channel_link.startswith("t.me") else f"https://t.me/{channel}"
+
+        # Додаємо завдання
+
+        data["tasks"].append({
+
+            "channel_id": channel_id,  # ID для перевірки підписки
+
+            "channel_name": channel_name,
+
+            "link": channel_link,  # Посилання для кнопки переходу
+
+            "text": text,
+
+            "reward": reward,
+
+            "max_uses": max_uses if max_uses > 0 else 999999,
+
+            "uses": 0
+
+        })
+
+        save_data()
+
+        # Показуємо превью
+
+        preview_text = (
+
+            f"{text}\n\n"
+
+            f"📌 Для выполнения задания нужно подписаться на канал:\n"
+
+            f"{channel_name}\n\n"
+
+            f"🎁 Награда: {reward}⭐️\n"
+
+            f"📊 Выполнено: 0/{max_uses if max_uses > 0 else '∞'}"
+
+        )
+
+        markup = types.InlineKeyboardMarkup()
+
+        markup.row(
+
+            types.InlineKeyboardButton("🔗 Перейти", url=channel_link),
+
+            types.InlineKeyboardButton("⏭️ Пропустить", callback_data="skip_task")
+
+        )
+
+        markup.row(
+
+            types.InlineKeyboardButton("✅ Подтвердить", callback_data="check_task")
+
+        )
+
+        bot.send_message(message.chat.id, "✅ <b>Превью задания:</b>", parse_mode="HTML")
+
+        bot.send_message(message.chat.id, preview_text, reply_markup=markup)
+
+        limit_text = f"{max_uses}" if max_uses > 0 else "∞"
+
+        bot.send_message(
+
+            message.chat.id,
+
+            f"✅ <b>Задание добавлено!</b>\n\n"
+
+            f"📝 Текст: {text[:50]}...\n"
+
+            f"🔍 Канал проверки: {channel_name} ({channel_id})\n"
+
+            f"🔗 Ссылка перехода: {channel_link}\n"
+
+            f"💰 Награда: {reward}⭐️\n"
+
+            f"📊 Лимит: {limit_text}",
+
+            parse_mode="HTML"
+
+        )
+
+        del admin_mode[message.from_user.id]
+
+
+
+
+    elif step == "add_delayed_delay":
+
+        try:
+
+            delay = int(message.text.strip())
+
+            if delay < 1:
+                bot.send_message(message.chat.id, "❌ Задержка должна быть больше 0")
+
+                del admin_mode[message.from_user.id]
+
+                return
+
+            admin_mode[message.from_user.id] = {
+
+                "step": "add_delayed_photo",
+
+                "delay": delay
+
+            }
+
+            bot.send_message(
+
+                message.chat.id,
+
+                "📷 Отправьте фото для сообщения\n"
+
+                "Или напишите '0' чтобы пропустить"
+
+            )
+
+        except:
+
+            bot.send_message(message.chat.id, "❌ Введите число")
+
+            del admin_mode[message.from_user.id]
+
+    elif step == "take_stars_amount":
+        try:
+            amount = float(message.text.strip())
+            if amount <= 0:
+                bot.send_message(message.chat.id, "❌ Количество должно быть больше 0")
+                return
+
+            user_id = mode.get("user_id")
+            balance = get_balance(user_id)
+
+            if amount > balance:
+                bot.send_message(message.chat.id, f"❌ Недостаточно звёзд! Баланс: {balance}⭐️")
+                return
+
+            # Знімаємо зірки
+            add_balance(user_id, -amount)
+
+            new_balance = get_balance(user_id)
+
+            bot.send_message(
+                message.chat.id,
+                f"✅ Снято {amount}⭐️\n"
+                f"👤 Пользователь: {user_id}\n"
+                f"💰 Новый баланс: {new_balance}⭐️"
+            )
+
+            # Сповіщаємо користувача
+            try:
+                bot.send_message(
+                    user_id,
+                    f"⚠️ Администратор снял с вашего баланса {amount}⭐️\n"
+                    f"💰 Текущий баланс: {new_balance}⭐️"
+                )
+            except:
+                pass
+
+            # Оновлюємо інформацію в попередньому повідомленні
+            info_text = (
+                f"👤 <b>Информация о пользователе</b>\n\n"
+                f"🆔 ID: <code>{user_id}</code>\n"
+                f"💰 Баланс: <b>{new_balance}⭐️</b>\n"
+                f"⚠️ Снято: {amount}⭐️"
+            )
+
+            try:
+                bot.edit_message_text(
+                    info_text,
+                    mode.get("chat_id"),
+                    mode.get("msg_id"),
+                    parse_mode="HTML"
+                )
+            except:
+                pass
+
+        except ValueError:
+            bot.send_message(message.chat.id, "❌ Введите число")
+            return
+
+        del admin_mode[message.from_user.id]
+
+
+    elif step == "add_delayed_photo":
+
+        if message.content_type == "photo":
+
+            # Користувач відправив фото
+
+            photo_id = message.photo[-1].file_id
+
+            admin_mode[message.from_user.id] = {
+
+                "step": "add_delayed_text",
+
+                "delay": mode.get("delay"),
+
+                "photo": photo_id
+
+            }
+
+            bot.send_message(message.chat.id, "📝 Введите текст сообщения (поддерживается HTML):")
+
+        else:
+
+            # Без фото
+
+            admin_mode[message.from_user.id] = {
+
+                "step": "add_delayed_text",
+
+                "delay": mode.get("delay"),
+
+                "photo": None
+
+            }
+
+            # Якщо це не "0", то це текст
+
+            if message.text != "0":
+                admin_actions_text(message)
+
+                return
+
+            bot.send_message(message.chat.id, "📝 Введите текст сообщения (поддерживается HTML):")
+
+
+    elif step == "add_delayed_text":
+
+        delay = mode.get("delay")
+
+        photo = mode.get("photo")
+
+        text = message.text
+
+        admin_mode[message.from_user.id] = {
+
+            "step": "add_delayed_buttons",
+
+            "delay": delay,
+
+            "photo": photo,
+
+            "text": text
+
+        }
+
+        bot.send_message(
+
+            message.chat.id,
+
+            "🔘 Теперь введите кнопки:\n\n"
+
+            "Текст - https://link\n"
+
+            "Или 0 — без кнопок\n\n"
+
+            "Пример:\n"
+
+            "Перейти - https://t.me/channel\n"
+
+            "Сайт - https://example.com"
+
+        )
+
+
+    elif step == "add_delayed_buttons":
+
+        delay = mode.get("delay")
+
+        photo = mode.get("photo")
+
+        text = mode.get("text")
+
+        buttons = []
+
+        if message.text != "0":
+
+            for line in message.text.split("\n"):
+
+                if " - " in line:
+                    btn_text, url = line.split(" - ", 1)
+
+                    buttons.append({
+
+                        "text": btn_text.strip(),
+
+                        "url": url.strip()
+
+                    })
+
+        # Створюємо запис
+
+        msg_data = {
+
+            "delay": delay,
+
+            "text": text,
+
+            "buttons": buttons if buttons else None,
+
+            "photo": photo
+
+        }
+
+        if "delayed_messages" not in data:
+            data["delayed_messages"] = []
+
+        data["delayed_messages"].append(msg_data)
+
+        save_data()
+
+        # Показуємо прев'ю
+
+        markup = None
+
+        if buttons:
+
+            markup = types.InlineKeyboardMarkup()
+
+            for btn in buttons:
+                markup.add(types.InlineKeyboardButton(btn['text'], url=btn['url']))
+
+        if photo:
+
+            bot.send_photo(message.chat.id, photo, caption=f"✅ Превью сообщения:\n\n{text}",
+
+                           parse_mode="HTML", reply_markup=markup)
+
+        else:
+
+            bot.send_message(message.chat.id, f"✅ Превью сообщения:\n\n{text}",
+
+                             parse_mode="HTML", reply_markup=markup)
+
+        bot.send_message(
+
+            message.chat.id,
+
+            f"✅ Сообщение добавлено!\n"
+
+            f"⏰ Задержка: {delay} сек\n"
+
+            f"📷 Фото: {'Да' if photo else 'Нет'}\n"
+
+            f"🔘 Кнопок: {len(buttons) if buttons else 0}"
+
+        )
+
+        del admin_mode[message.from_user.id]
+
+
+    elif step == "add_delayed_text":
+        delay = mode.get("delay")
+        text = message.text
+
+        if "delayed_messages" not in data:
+            data["delayed_messages"] = []
+
+        data["delayed_messages"].append({
+            "delay": delay,
+            "text": text
+        })
+        save_data()
+
+        bot.send_message(
+            message.chat.id,
+            f"✅ Сообщение добавлено!\n"
+            f"⏰ Задержка: {delay} сек\n"
+            f"📝 Текст: {text[:100]}{'...' if len(text) > 100 else ''}"
+        )
+        del admin_mode[message.from_user.id]
+
+    elif step == "delete_task":
+        try:
+            idx = int(message.text) - 1
+            if 0 <= idx < len(data["tasks"]):
+                removed = data["tasks"].pop(idx)
+                save_data()
+                bot.send_message(message.chat.id, f"🗑 Удалено: {removed['link']} | {removed['reward']}⭐️")
+            else:
+                bot.send_message(message.chat.id, "❌ Неверный номер")
+        except:
+            bot.send_message(message.chat.id, "❌ Введите число")
+        del admin_mode[message.from_user.id]
+
+
+
+    elif step == "add_sponsor_link":
+        channel_input = message.text.strip()
+
+        if channel_input.startswith("-100") or channel_input.lstrip("-").isdigit():
+            channel_id = channel_input
+            try:
+                chat = bot.get_chat(channel_id)
+                channel_name = chat.title or "Канал"
+                channel_link = chat.invite_link or f"https://t.me/c/{str(channel_id)[4:]}"
+            except:
+                channel_link = channel_input
+                channel_name = "Канал"
+        elif "t.me/+" in channel_input or "joinchat" in channel_input:
+            channel_link = channel_input
+            try:
+                chat = bot.get_chat(channel_input)
+                channel_id = str(chat.id)
+                channel_name = chat.title or "Канал"
+            except:
+                channel_id = channel_input
+                channel_name = "Канал"
+        elif "t.me/" in channel_input:
+            channel_link = channel_input
+            channel_username = channel_input.split("/")[-1].split("?")[0]
+            channel_id = "@" + channel_username
+            try:
+                chat = bot.get_chat(channel_id)
+                channel_name = chat.title or channel_username
+            except:
+                channel_name = channel_username
+        elif channel_input.startswith("@"):
+            channel_id = channel_input
+            channel_link = f"https://t.me/{channel_input.replace('@', '')}"
+            try:
+                chat = bot.get_chat(channel_id)
+                channel_name = chat.title
+            except:
+                channel_name = channel_id
+        else:
+            channel_id = "@" + channel_input
+            channel_link = f"https://t.me/{channel_input}"
+            try:
+                chat = bot.get_chat(channel_id)
+                channel_name = chat.title
+            except:
+                bot.send_message(message.chat.id, "❌ Не удалось найти. Проверьте ссылку.")
+                return
+
+        admin_mode[message.from_user.id] = {
+            "step": "add_sponsor_button_text",
+            "channel_id": channel_id,
+            "channel_link": channel_link,
+            "channel_name": channel_name
+        }
+        bot.send_message(
+            message.chat.id,
+            f"✅ Канал: {channel_name}\n\n"
+            f"📝 Введите текст для кнопки:\n"
+            f"Например: Подписаться на спонсора"
+        )
+
+
+    elif step == "add_sponsor_button_text":
+
+        channel_id = mode.get("channel_id")
+
+        channel_link = mode.get("channel_link")
+
+        channel_name = mode.get("channel_name")
+
+        button_text = message.text.strip()
+
+        admin_mode[message.from_user.id] = {
+
+            "step": "add_sponsor_check_link",
+
+            "channel_id": channel_id,
+
+            "channel_link": channel_link,
+
+            "channel_name": channel_name,
+
+            "button_text": button_text
+
+        }
+
+        bot.send_message(
+
+            message.chat.id,
+
+            f"🔍 Введите ID или публичную ссылку канала для проверки подписки:\n\n"
+
+            f"• Для публичного: @username или https://t.me/username\n"
+
+            f"• Для приватного: -1001234567890\n\n"
+
+            f"Это нужно, чтобы бот мог проверить, подписан ли пользователь.\n"
+
+            f"Если ссылка для перехода и ссылка для проверки совпадают — введите то же самое."
+
+        )
+
+
+    elif step == "add_sponsor_check_link":
+
+        channel_id = mode.get("channel_id")
+
+        channel_link = mode.get("channel_link")
+
+        channel_name = mode.get("channel_name")
+
+        button_text = mode.get("button_text")
+
+        check_input = message.text.strip()
+
+        # Визначаємо ID для перевірки
+
+        if check_input.startswith("-100") or check_input.lstrip("-").isdigit():
+
+            check_id = check_input
+
+        elif check_input.startswith("@"):
+
+            check_id = check_input
+
+        elif "t.me/" in check_input:
+
+            check_id = "@" + check_input.split("/")[-1]
+
+        else:
+
+            check_id = "@" + check_input
+
+        # Перевіряємо, чи можемо отримати інформацію про канал
+
+        try:
+
+            test_chat = bot.get_chat(check_id)
+
+            check_name = test_chat.title or check_id
+
+        except:
+
+            bot.send_message(message.chat.id, f"⚠️ Не удалось проверить канал {check_id}, но он будет добавлен.")
+
+            check_name = check_id
+
+        admin_mode[message.from_user.id] = {
+
+            "step": "add_sponsor_limit",
+
+            "channel_id": channel_id,
+
+            "channel_link": channel_link,
+
+            "channel_name": channel_name,
+
+            "button_text": button_text,
+
+            "check_id": check_id
+
+        }
+
+        bot.send_message(
+
+            message.chat.id,
+
+            f"✅ Канал для проверки: {check_name} ({check_id})\n\n"
+
+            f"👥 Введите лимит подписок на этот канал:\n"
+
+            f"• 0 - безлимит\n"
+
+            f"• 50 - максимум 50 пользователей\n"
+
+            f"• 100 - максимум 100 пользователей\n\n"
+
+            f"Когда лимит будет достигнут, спонсор перестанет показываться."
+
+        )
+
+
+    elif step == "add_sponsor_limit":
+
+        channel_id = mode.get("channel_id")
+
+        channel_link = mode.get("channel_link")
+
+        channel_name = mode.get("channel_name")
+
+        button_text = mode.get("button_text")
+
+        check_id = mode.get("check_id")
+
+        try:
+
+            limit = int(message.text.strip())
+
+            if limit < 0:
+                limit = 0
+
+        except:
+
+            bot.send_message(message.chat.id, "❌ Введите число")
+
+            return
+
+        # Додаємо канал
+
+        channel_info = {
+
+            "id": check_id,  # Використовуємо check_id для перевірки підписки
+
+            "name": channel_name,
+
+            "link": channel_link,  # Посилання для кнопки переходу
+
+            "button_text": button_text
+
+        }
+
+        if "sponsor_channels" not in data:
+            data["sponsor_channels"] = []
+
+        for ch in data["sponsor_channels"]:
+
+            if ch["id"] == check_id:
+                bot.send_message(message.chat.id, "❌ Этот канал уже добавлен!")
+
+                del admin_mode[message.from_user.id]
+
+                return
+
+        data["sponsor_channels"].append(channel_info)
+
+        if limit > 0:
+
+            if "sponsor_limits" not in data:
+                data["sponsor_limits"] = {}
+
+            data["sponsor_limits"][check_id] = limit
+
+        save_data()
+
+        limit_text = f"{limit}" if limit > 0 else "безлимит"
+
+        # Превью
+
+        markup = types.InlineKeyboardMarkup()
+
+        markup.add(types.InlineKeyboardButton(button_text, url=channel_link))
+
+        bot.send_message(
+
+            message.chat.id,
+
+            f"✅ <b>Спонсор добавлен!</b>\n\n"
+
+            f"📢 Название: {channel_name}\n"
+
+            f"🔗 Ссылка для перехода: {channel_link}\n"
+
+            f"🔍 ID для проверки: {check_id}\n"
+
+            f"🔘 Кнопка: {button_text}\n"
+
+            f"👥 Лимит: {limit_text}\n\n"
+
+            f"Превью кнопки:",
+
+            parse_mode="HTML",
+
+            reply_markup=markup
+
+        )
+
+        del admin_mode[message.from_user.id]
+
+
+
+
+
+    elif step == "search_user":
+
+        search_query = message.text.strip()
+
+        searching_msg = bot.send_message(message.chat.id, "⏳ Ищу пользователя...")
+
+        found_user = None
+
+        found_uid = None
+
+        found_username = None
+
+        # Пошук за ID
+
+        if search_query.isdigit():
+
+            uid = search_query
+
+            if uid in data["users"]:
+                found_user = uid
+
+                found_uid = uid
+
+        else:
+
+            # Спочатку шукаємо в локальній базі
+
+            username = search_query.replace("@", "").strip()
+
+            local_uid = search_user_local(username)
+
+            if local_uid:
+
+                found_user = local_uid
+
+                found_uid = local_uid
+
+                found_username = data.get("usernames", {}).get(local_uid, username)
+
+            else:
+
+                # Якщо не знайдено локально, шукаємо через Telegram API
+
+                try:
+
+                    user_info = bot.get_chat(f"@{username}")
+
+                    if user_info:
+
+                        found_uid = str(user_info.id)
+
+                        found_username = user_info.username
+
+                        if found_uid in data["users"]:
+
+                            found_user = found_uid
+
+                        else:
+
+                            try:
+
+                                bot.delete_message(message.chat.id, searching_msg.message_id)
+
+                            except:
+
+                                pass
+
+                            bot.send_message(
+
+                                message.chat.id,
+
+                                f"❌ Пользователь @{found_username} (ID: {found_uid}) есть в Telegram, "
+
+                                "но не зарегистрирован в боте"
+
+                            )
+
+                            del admin_mode[message.from_user.id]
+
+                            return
+
+
+                except Exception as e:
+
+                    try:
+
+                        bot.delete_message(message.chat.id, searching_msg.message_id)
+
+                    except:
+
+                        pass
+
+                    error_text = str(e)
+
+                    if "chat not found" in error_text.lower() or "400" in error_text:
+
+                        bot.send_message(message.chat.id, "❌ Пользователь с таким username не найден в Telegram")
+
+                    elif "user not found" in error_text.lower():
+
+                        bot.send_message(message.chat.id, "❌ Пользователь не найден")
+
+                    else:
+
+                        bot.send_message(
+
+                            message.chat.id,
+
+                            "❌ Ошибка поиска. Возможно, пользователь никогда не взаимодействовал с ботом.\n"
+
+                            "Попробуйте ввести ID пользователя."
+
+                        )
+
+                    del admin_mode[message.from_user.id]
+
+                    return
+
+        # Видаляємо повідомлення "Шукаю..."
+
+        try:
+
+            bot.delete_message(message.chat.id, searching_msg.message_id)
+
+        except:
+
+            pass
+
+        if found_user and found_uid:
+
+            # Користувач знайдений
+
+            balance = get_balance(int(found_uid))
+
+            is_user_banned = is_banned(int(found_uid))
+
+            tasks_completed = len(data.get("completed_tasks", {}).get(found_uid, []))
+
+            referrals_count = len(data.get("referrals", {}).get(found_uid, []))
+
+            game_stats_data = data.get("game_stats", {}).get(found_uid, {"played": 0, "won": 0})
+
+            status = "🚫 Заблокирован" if is_user_banned else "✅ Активен"
+
+            ban_reason = data.get("banned", {}).get(found_uid, "")
+
+            user_info_text = f"🆔 ID: <code>{found_uid}</code>\n"
+
+            if found_username:
+                user_info_text = f"👤 Username: @{found_username}\n" + user_info_text
+
+            text = (
+
+                f"👤 <b>Информация о пользователе</b>\n\n"
+
+                f"{user_info_text}"
+
+                f"📊 Статус: {status}\n"
+
+                f"💰 Баланс: <b>{balance}⭐️</b>\n\n"
+
+                f"📋 Выполнено заданий: {tasks_completed}\n"
+
+                f"👥 Рефералов: {referrals_count}\n"
+
+                f"🎮 Игр сыграно: {game_stats_data['played']}\n"
+
+                f"🎉 Выигрышей в игре: {game_stats_data['won']}\n"
+
+            )
+
+            if is_user_banned:
+                text += f"\n🚫 Причина блокировки: {ban_reason}"
+
+            markup = types.InlineKeyboardMarkup(row_width=2)
+
+            if is_user_banned:
+                markup.add(types.InlineKeyboardButton("✅ Разблокировать", callback_data=f"unban_{found_uid}"))
+            else:
+                markup.add(types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"banuser_{found_uid}"))
+
+            markup.add(
+                types.InlineKeyboardButton("💬 Написать", callback_data=f"msguser_{found_uid}"),
+                types.InlineKeyboardButton("🔄 Обновить", callback_data=f"refresh_{found_uid}")
+            )
+            markup.add(
+                types.InlineKeyboardButton("👥 Рефералы", callback_data=f"reflist_{found_uid}"),
+                types.InlineKeyboardButton("➖ Снять звёзды", callback_data=f"take_stars_{found_uid}")  # ← ДОДАТИ
+            )
+            markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+
+            bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+        else:
+
+            bot.send_message(message.chat.id, "❌ Пользователь не найден в базе данных бота")
+
+        del admin_mode[message.from_user.id]
+
+
+# ----------------------------
+# Обробник кнопки зняти зірки
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data.startswith("take_stars_"))
+def take_stars_start(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    uid = call.data.replace("take_stars_", "")
+    balance = get_balance(int(uid))
+
+    admin_mode[call.from_user.id] = {
+        "step": "take_stars_amount",
+        "user_id": int(uid),
+        "chat_id": call.message.chat.id,
+        "msg_id": call.message.message_id
+    }
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅ Отмена", callback_data=f"refresh_{uid}"))
+
+    bot.send_message(
+        call.message.chat.id,
+        f"💰 Баланс пользователя {uid}: <b>{balance}⭐️</b>\n\n"
+        f"Введите количество звёзд для снятия:",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+    bot.answer_callback_query(call.id)
+
+
+
+# ----------------------------
+# Обробник кнопки рефрали
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data.startswith("reflist_"))
+def show_referrals_list(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    uid = call.data.replace("reflist_", "")
+
+    referrals = data.get("referrals", {}).get(uid, [])
+
+    if not referrals:
+        text = f"👤 Пользователь {uid} не имеет рефералов"
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data=f"refresh_{uid}"))
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+        bot.answer_callback_query(call.id)
+        return
+
+    text = f"👥 <b>Рефералы пользователя {uid}</b>\n\n"
+    text += f"Всего рефералов: {len(referrals)}\n"
+    text += f"Подписались на спонсоров: {len([r for r in referrals if r in data.get('subscribed_users', {})])}\n\n"
+    text += "<b>Список:</b>\n\n"
+
+    for i, ref_uid in enumerate(referrals, 1):
+        ref_username = data.get("usernames", {}).get(ref_uid, "нет username")
+        subscribed = "✅" if ref_uid in data.get("subscribed_users", {}) else "❌"
+        ref_balance = get_balance(int(ref_uid))
+
+        # Отримуємо час реєстрації
+        timestamp = data.get("referral_times", {}).get(uid, {}).get(ref_uid, 0)
+        if timestamp > 0:
+            from datetime import datetime
+            reg_time = datetime.fromtimestamp(timestamp).strftime("%d.%m.%Y %H:%M")
+            time_text = f"🕐 {reg_time}\n"
+        else:
+            time_text = ""
+
+        text += f"{i}. ID: <code>{ref_uid}</code>\n"
+        text += f"   👤 @{ref_username}\n"
+        text += f"   💰 Баланс: {ref_balance}⭐️\n"
+        text += f"   📢 Спонсоры: {subscribed}\n"
+        if time_text:
+            text += f"   {time_text}"
+        text += "\n"
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data=f"refresh_{uid}"))
+
+    if len(text) > 4000:
+        parts = [text[i:i + 4000] for i in range(0, len(text), 4000)]
+        for part in parts:
+            bot.send_message(call.message.chat.id, part, parse_mode="HTML")
+        bot.edit_message_text("👥 Список рефералов отправлен выше", call.message.chat.id, call.message.message_id)
+    else:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup,
+                              parse_mode="HTML")
+
+    bot.answer_callback_query(call.id)
+
+
+# ----------------------------
+# Обробник кнопки купить подарки
+# ----------------------------
+# ----------------------------
+# МАГАЗИН ПОДАРУНКІВ (оплата Telegram Stars)
+# ----------------------------
+
+@bot.message_handler(func=lambda m: m.text == "🛍️ Купить подарки")
+def shop_menu(message):
+    if is_banned(message.from_user.id):
+        return
+
+    # ❌ ВИДАЛЯЄМО цю перевірку:
+    # if not is_user_registered(message.from_user.id):
+    #     bot.send_message(message.chat.id, "❌ Сначала пройдите регистрацию! Напишите /start")
+    #     return
+
+    # Перевірку на спонсорів теж краще прибрати, щоб не блокувало покупки
+    # if data.get("sponsor_channels"):
+    #     not_subscribed = check_subscriptions(message.from_user.id)
+    #     if not_subscribed:
+    #         show_subscription_check(message, message.from_user.id)
+    #         return
+
+    gifts = data.get("gift_items", {})
+
+    if not gifts:
+        bot.send_message(
+            message.chat.id,
+            "🛍️ <b>Магазин подарков</b>\n\n"
+            "К сожалению, сейчас нет доступных подарков.\n"
+            "Загляните позже!",
+            parse_mode="HTML"
+        )
+        return
+
+    text = (
+        f"🛍️ <b>Магазин подарков</b>\n\n"
+        f"⭐️ Оплата происходит <b>Telegram Stars</b> с вашего баланса в Telegram.\n\n"
+        f"Выберите подарок для покупки:"
+    )
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+
+    for key, gift in gifts.items():
+        markup.add(types.InlineKeyboardButton(
+            f"{gift['name']} — {gift['price']}⭐️",
+            callback_data=f"buy_gift_{key}"
+        ))
+
+    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("buy_gift_"))
+def process_gift_purchase(call):
+    user_id = call.from_user.id
+
+    # Получаем ключ подарка из callback_data
+    gift_key = call.data.replace("buy_gift_", "")
+
+    gifts = data.get("gift_items", {})
+    gift = gifts.get(gift_key)
+
+    if not gift:
+        bot.answer_callback_query(call.id, "❌ Подарок не найден")
+        return
+
+    gift_name = gift["name"]
+    price = gift["price"]
+
+    # Создаем инвойс на оплату Telegram Stars
+    prices = [types.LabeledPrice(label=gift_name, amount=price)]
+
+    try:
+        bot.send_invoice(
+            chat_id=call.message.chat.id,
+            title=f"Покупка: {gift_name}",
+            description=f"Вы приобретаете {gift_name} за {price} Telegram Stars",
+            invoice_payload=f"gift_{gift_key}_{user_id}",
+            provider_token="",
+            currency="XTR",
+            prices=prices,
+            start_parameter=f"buy_gift_{gift_key}",
+            need_name=False,
+            need_phone_number=False,
+            need_email=False,
+            need_shipping_address=False
+        )
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"❌ Ошибка при создании счета: {e}")
+
+    bot.answer_callback_query(call.id)
+
+
+# ----------------------------
+# ОБРАБОТКА ОПЛАТЫ (successful_payment)
+# ----------------------------
+@bot.pre_checkout_query_handler(func=lambda query: True)
+def checkout_process(pre_checkout_query):
+    # Просто подтверждаем, что оплата возможна
+    bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+
+
+@bot.message_handler(content_types=['successful_payment'])
+def successful_payment(message):
+    user_id = message.from_user.id
+    username = message.from_user.username or "нет username"
+    payment = message.successful_payment
+
+    payload = payment.invoice_payload
+    # payload имеет вид: gift_{gift_key}_{user_id}
+    parts = payload.split("_")
+    if len(parts) >= 2:
+        gift_key = parts[1]
+    else:
+        gift_key = "unknown"
+
+    gifts = data.get("gift_items", {})
+    gift = gifts.get(gift_key, {"name": "Подарок", "price": payment.total_amount})
+
+    gift_name = gift["name"]
+    price = payment.total_amount
+
+    # Сообщение пользователю
+    bot.send_message(
+        user_id,
+        f"✅ <b>Покупка успешна!</b>\n\n"
+        f"🎁 Вы приобрели: {gift_name}\n"
+        f"💰 Стоимость: {price}⭐️ (Telegram Stars)\n\n"
+        f"Ожидайте выдачи подарка от администратора.",
+        parse_mode="HTML"
+    )
+
+    # Сообщение админу
+    admin_text = (
+        f"🛍️ <b>НОВАЯ ПОКУПКА</b>\n\n"
+        f"👤 @{username}\n"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"🎁 Подарок: {gift_name}\n"
+        f"💰 Стоимость: {price} Telegram Stars\n"
+        f"🕐 Время: {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
+    )
+
+    admin_markup = types.InlineKeyboardMarkup()
+    admin_markup.row(
+        types.InlineKeyboardButton("✅ Выдано", callback_data=f"gift_done_{user_id}_{gift_key}"),
+        types.InlineKeyboardButton("❌ Отклонить", callback_data=f"gift_cancel_{user_id}_{gift_key}")
+    )
+    admin_markup.row(
+        types.InlineKeyboardButton("🔍 Профиль", callback_data=f"profile_from_gift_{user_id}")
+    )
+
+    try:
+        bot.send_message(CHANNEL_ID, admin_text, reply_markup=admin_markup, parse_mode="HTML")
+    except:
+        bot.send_message(ADMIN_ID, admin_text, reply_markup=admin_markup, parse_mode="HTML")
+
+# ----------------------------
+# ОБРАБОТЧИКИ ДЛЯ АДМИНА (выдача/отклонение)
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data.startswith("gift_done_"))
+def gift_done_by_admin(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    parts = call.data.split("_")
+    if len(parts) < 4:
+        return
+
+    user_id = int(parts[2])
+    gift_key = parts[3]
+
+    gifts = data.get("gift_items", {})
+    gift = gifts.get(gift_key, {"name": "Подарок"})
+    gift_name = gift["name"]
+
+    # Запись о выдаче
+    if "gifts_issued" not in data:
+        data["gifts_issued"] = {}
+
+    uid = str(user_id)
+    if uid not in data["gifts_issued"]:
+        data["gifts_issued"][uid] = []
+
+    data["gifts_issued"][uid].append({
+        "gift": gift_name,
+        "gift_key": gift_key,
+        "date": datetime.now().strftime('%d.%m.%Y %H:%M:%S'),
+        "admin": call.from_user.username or str(ADMIN_ID)
+    })
+    save_data()
+
+    # Сообщение пользователю
+    bot.send_message(
+        user_id,
+        f"✅ <b>Ваш подарок выдан!</b>\n\n"
+        f"🎁 {gift_name} ожидает вас!\n"
+        f"Обратитесь к @Chipka_Ckyn для получения.",
+        parse_mode="HTML"
+    )
+
+    # Редактируем сообщение в канале
+    msg_text = call.message.text or ""
+    new_text = msg_text + "\n\n✅ ВЫДАНО"
+    try:
+        bot.edit_message_text(new_text, call.message.chat.id, call.message.message_id, parse_mode="HTML")
+    except:
+        pass
+
+    bot.answer_callback_query(call.id, "✅ Подарок отмечен как выданный")
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("gift_cancel_"))
+def gift_cancel_by_admin(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    parts = call.data.split("_")
+    if len(parts) < 4:
+        return
+
+    user_id = int(parts[2])
+    gift_key = parts[3]
+
+    gifts = data.get("gift_items", {})
+    gift = gifts.get(gift_key, {"name": "Подарок"})
+    gift_name = gift["name"]
+
+    # Возвращать звезды нельзя! Это особенность Telegram Stars.
+    bot.send_message(
+        user_id,
+        f"⚠️ <b>Ваша покупка отклонена администратором</b>\n\n"
+        f"🎁 {gift_name}\n"
+        f"К сожалению, подарок не будет выдан.\n"
+        f"По вопросам обращайтесь к @Chipka_Ckyn",
+        parse_mode="HTML"
+    )
+
+    # Редактируем сообщение в канале
+    msg_text = call.message.text or ""
+    new_text = msg_text + "\n\n❌ ОТКЛОНЕНО"
+    try:
+        bot.edit_message_text(new_text, call.message.chat.id, call.message.message_id, parse_mode="HTML")
+    except:
+        pass
+
+    bot.answer_callback_query(call.id, "❌ Покупка отклонена (звезды не возвращаются)")
+
+
+# ----------------------------
+# ПОКУПКА ПОДАРКОВ
+# ----------------------------
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("buy_gift_"))
+def process_gift_purchase(call):
+    user_id = call.from_user.id
+    username = call.from_user.username or "нет username"
+    balance = get_balance(user_id)
+
+    gift_prices = {
+        "mishka": 9,
+        "rose": 21,
+        "cake": 45,
+        "ring": 97
+    }
+
+    gift_names = {
+        "mishka": "🧸 Мишки",
+        "rose": "🌹 Роза",
+        "cake": "🎂 Торт",
+        "ring": "💍 Кольцо"
+    }
+
+    gift_key = call.data.replace("buy_gift_", "")
+    price = gift_prices.get(gift_key, 0)
+    gift_name = gift_names.get(gift_key, "Подарок")
+
+    if price == 0:
+        bot.answer_callback_query(call.id, "❌ Ошибка: подарок не найден")
+        return
+
+    if balance < price:
+        bot.answer_callback_query(
+            call.id,
+            f"❌ Недостаточно звезд! Нужно: {price}⭐️, у вас: {balance}⭐️",
+            show_alert=True
+        )
+        return
+
+    # Списываем звезды
+    add_balance(user_id, -price)
+    new_balance = get_balance(user_id)
+
+    # Сообщение пользователю
+    bot.send_message(
+        user_id,
+        f"✅ <b>Покупка успешна!</b>\n\n"
+        f"🎁 Вы приобрели: {gift_name}\n"
+        f"💰 Стоимость: {price}⭐️\n"
+        f"📊 Ваш новый баланс: {new_balance}⭐️\n\n"
+        f"Ожидайте выдачи подарка от администратора.",
+        parse_mode="HTML"
+    )
+
+    # Сообщение админу (тоже на русском)
+    admin_text = (
+        f"🛍️ <b>НОВАЯ ПОКУПКА</b>\n\n"
+        f"👤 @{username}\n"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"🎁 Подарок: {gift_name}\n"
+        f"💰 Стоимость: {price}⭐️\n"
+        f"🕐 Время: {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
+    )
+
+    admin_markup = types.InlineKeyboardMarkup()
+    admin_markup.row(
+        types.InlineKeyboardButton("✅ Выдано", callback_data=f"gift_done_{user_id}_{gift_key}"),
+        types.InlineKeyboardButton("❌ Отклонить", callback_data=f"gift_cancel_{user_id}_{gift_key}")
+    )
+    admin_markup.row(
+        types.InlineKeyboardButton("🔍 Профиль", callback_data=f"profile_from_gift_{user_id}")
+    )
+
+    try:
+        bot.send_message(CHANNEL_ID, admin_text, reply_markup=admin_markup, parse_mode="HTML")
+    except:
+        bot.send_message(ADMIN_ID, admin_text, reply_markup=admin_markup, parse_mode="HTML")
+
+    bot.answer_callback_query(call.id, f"✅ {gift_name} куплен! Ожидайте выдачи.")
+
+    # Обновляем меню магазина
+    shop_menu(call.message)
+
+
+# ----------------------------
+# Обработчик подтверждения выдачи подарка админом
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data.startswith("gift_done_"))
+def gift_done_by_admin(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    parts = call.data.split("_")
+    if len(parts) < 4:
+        return
+
+    user_id = int(parts[2])
+    gift_key = parts[3]
+
+    gift_names = {
+        "mishka": "🧸 Мишки",
+        "rose": "🌹 Роза",
+        "cake": "🎂 Торт",
+        "ring": "💍 Кольцо"
+    }
+    gift_name = gift_names.get(gift_key, "Подарок")
+
+    # Сообщение пользователю
+    bot.send_message(
+        user_id,
+        f"✅ <b>Ваш подарок выдан!</b>\n\n"
+        f"🎁 {gift_name} ожидает вас!\n"
+        f"Обратитесь к @Reignpp для получения.",
+        parse_mode="HTML"
+    )
+
+    # Редактируем сообщение в канале
+    msg_text = call.message.text or ""
+    new_text = msg_text + "\n\n✅ ВЫДАНО"
+    try:
+        bot.edit_message_text(
+            new_text,
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="HTML"
+        )
+    except:
+        pass
+
+    bot.answer_callback_query(call.id, "✅ Подарок отмечен как выданный")
+
+
+# ----------------------------
+# Обработчик отклонения покупки админом
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data.startswith("gift_cancel_"))
+def gift_cancel_by_admin(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    parts = call.data.split("_")
+    if len(parts) < 4:
+        return
+
+    user_id = int(parts[2])
+    gift_key = parts[3]
+
+    gift_names = {
+        "mishka": "🧸 Мишки",
+        "rose": "🌹 Роза",
+        "cake": "🎂 Торт",
+        "ring": "💍 Кольцо"
+    }
+    gift_name = gift_names.get(gift_key, "Подарок")
+
+    # Возвращаем звезды пользователю
+    price = {"mishka": 9, "rose": 21, "cake": 45, "ring": 97}.get(gift_key, 0)
+    if price > 0:
+        add_balance(user_id, price)
+        # Сообщение пользователю
+        bot.send_message(
+            user_id,
+            f"⚠️ <b>Ваша покупка отклонена администратором</b>\n\n"
+            f"🎁 {gift_name}\n"
+            f"💰 Звезды возвращены: {price}⭐️",
+            parse_mode="HTML"
+        )
+
+    # Редактируем сообщение в канале
+    msg_text = call.message.text or ""
+    new_text = msg_text + "\n\n❌ ОТКЛОНЕНО"
+    try:
+        bot.edit_message_text(
+            new_text,
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="HTML"
+        )
+    except:
+        pass
+
+    bot.answer_callback_query(call.id, "❌ Покупка отклонена, звезды возвращены")
+
+
+@bot.message_handler(func=lambda m: m.text == "📦 Выданные подарки" and m.from_user.id == ADMIN_ID)
+def show_gifts_issued(message):
+    gifts = data.get("gifts_issued", {})
+
+    if not gifts:
+        bot.send_message(message.chat.id, "📦 Нет выданных подарков")
+        return
+
+    text = "📦 <b>История выданных подарков:</b>\n\n"
+    for uid, items in gifts.items():
+        username = data.get("usernames", {}).get(uid, "нет username")
+        text += f"👤 @{username} (ID: {uid})\n"
+        for item in items:
+            text += f"   🎁 {item['gift']} — {item['date']}\n"
+        text += "\n"
+
+    # Если текст слишком длинный, разбиваем
+    if len(text) > 4000:
+        for i in range(0, len(text), 4000):
+            bot.send_message(message.chat.id, text[i:i + 4000], parse_mode="HTML")
+    else:
+        bot.send_message(message.chat.id, text, parse_mode="HTML")
+
+
+# ----------------------------
+# Обробка натискання "Грати"
+# ----------------------------
+@bot.callback_query_handler(func=lambda call: call.data == "play_game")
+def start_game(call):
+    user_id = call.from_user.id
+    uid = str(user_id)
+
+    prices = [types.LabeledPrice(label="Сердце💝 за 5 звезд", amount=5)]
+
+    bot.send_invoice(
+        chat_id=call.message.chat.id,
+        title="«🧸 Мишки»",
+        description="Подтверждение оплаты",
+        invoice_payload=f"game_attempt_{user_id}",
+        provider_token="",
+        currency="XTR",
+        prices=prices,
+        start_parameter="game_start",
+        need_name=False,
+        need_phone_number=False,
+        need_email=False,
+        need_shipping_address=False
+    )
+
+    bot.answer_callback_query(call.id)
+
+# ----------------------------
+# Обробка успішної оплати
+# ----------------------------
+@bot.pre_checkout_query_handler(func=lambda query: True)
+def checkout_process(pre_checkout_query):
+    bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+
+# ----------------------------
+# Обробка отримання оплати
+# ----------------------------
+@bot.message_handler(content_types=['successful_payment'])
+def successful_payment(message):
+    user_id = message.from_user.id
+    uid = str(user_id)
+
+    # Очищаємо попередній вибір
+    if "selected_tickets" in data and uid in data["selected_tickets"]:
+        del data["selected_tickets"][uid]
+
+    # Отримуємо payload платежу
+    payload = message.successful_payment.invoice_payload
+
+    # ДОДАТИ: Відстежуємо гру за спецпосиланням
+    if uid in data.get("user_sources", {}):
+        source = data["user_sources"][uid]
+        if source in data.get("special_links", {}):
+            if "game_plays" not in data["special_links"][source]:
+                data["special_links"][source]["game_plays"] = 0
+            data["special_links"][source]["game_plays"] += 1
+            save_data()
+
+    if payload.startswith("game_attempt_"):
+        # Генеруємо поле білетів (20 переможних, 5 пустих)
+        # Генеруємо поле білетів (4 переможних, 21 пустих)
+        tickets = []
+        for i in range(4):
+            tickets.append({"id": i, "type": "win", "symbol": "💝"})
+        for i in range(4, 25):
+            tickets.append({"id": i, "type": "lose", "symbol": "❌"})
+
+        # Перемішуємо білети
+        random.shuffle(tickets)
+
+        # Зберігаємо сесію для цього користувача
+        game_sessions[uid] = tickets.copy()
+
+        # Створюємо клавіатуру з 25 білетів (5x5)
+        markup = types.InlineKeyboardMarkup(row_width=5)
+        buttons = []
+
+        for ticket in tickets:
+            callback_data = f"ticket_{ticket['id']}_{ticket['type']}"
+            buttons.append(types.InlineKeyboardButton("🎟", callback_data=callback_data))
+
+        markup.add(*buttons)
+        markup.row(types.InlineKeyboardButton("⬅ Назад", callback_data="back_to_game_menu"))
+
+        bot.send_message(
+            message.chat.id,
+                        "🎲 Выберите билет!\n\n"
+            "Среди 25 билетов спрятано 4 🧸 мишки!\n"
+            "Выберите один билет, чтобы проверить удачу:",
+            reply_markup=markup
+        )
+
+        bot.send_message(message.chat.id, "✅ Подтверждение оплаты\n\nТеперь выберите билет выше 👆")
+
+
+# ----------------------------
+# Обробка вибору білету
+# ----------------------------
+# Зберігаємо ігрові сесії
+game_sessions = {}
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("ticket_"))
+def handle_ticket_choice(call):
+    user_id = call.from_user.id
+    uid = str(user_id)
+
+    # Отримуємо інформацію про вибраний білет
+    parts = call.data.split("_")
+    selected_ticket_id = int(parts[1])
+    ticket_type = parts[2]
+
+    # Перевіряємо, чи не вибрано вже білет
+    if uid in data.get("selected_tickets", {}):
+        bot.answer_callback_query(call.id, "❌ Вы уже выбрали билет!", show_alert=True)
+        return
+
+    # Позначаємо, що користувач вибрав білет
+    if "selected_tickets" not in data:
+        data["selected_tickets"] = {}
+    data["selected_tickets"][uid] = True
+
+    # Оновлюємо статистику
+    if uid not in data["game_stats"]:
+        data["game_stats"][uid] = {"played": 0, "won": 0}
+
+    data["game_stats"][uid]["played"] += 1
+
+    # Отримуємо збережений порядок білетів
+    # Якщо його немає, створюємо новий
+    if uid not in game_sessions:
+        all_tickets = []
+        for i in range(4):
+            all_tickets.append({"id": i, "type": "win", "symbol": "🧸"})
+        for i in range(4, 25):
+            all_tickets.append({"id": i, "type": "lose", "symbol": "❌"})
+            random.shuffle(all_tickets)
+        game_sessions[uid] = all_tickets
+
+    all_tickets = game_sessions[uid]
+
+    # Створюємо клавіатуру з результатами
+    markup = types.InlineKeyboardMarkup(row_width=5)
+    buttons = []
+
+    for ticket in all_tickets:
+        if ticket["id"] == selected_ticket_id:
+            # Показуємо вибраний білет з індикатором
+            if ticket_type == "win":
+                buttons.append(types.InlineKeyboardButton("✅🧸", callback_data="none"))
+            else:
+                buttons.append(types.InlineKeyboardButton("❌", callback_data="none"))
+        else:
+            # Показуємо інші білети
+            if ticket["type"] == "win":
+                buttons.append(types.InlineKeyboardButton("🧸", callback_data="none"))
+            else:
+                buttons.append(types.InlineKeyboardButton("⬜", callback_data="none"))
+
+    markup.add(*buttons)
+    markup.row(types.InlineKeyboardButton("⬅ В меню игры", callback_data="back_to_game_menu"))
+
+    if ticket_type == "win":
+        data["game_stats"][uid]["won"] += 1
+
+        username = call.from_user.username or "нет username"
+        game_record = {
+            "user_id": user_id,
+            "username": username,
+            "prize": 15,
+            "time": int(time.time())
+        }
+        data["game_history"].append(game_record)
+        save_data()
+
+        text = (
+            f"🎉 *ПОЗДРАВЛЯЕМ! ВЫ ВЫИГРАЛИ!*\n\n"
+            f"Вы нашли 🧸 мишку!\n"
+            f"Ваш приз: *15⭐️*\n\n"
+            f"📦 Приз будет отправлен на вывод\n"
+            f"Ожидайте обработки администратором\n\n"
+            f"📊 *Результаты:*\n"
+            f"🧸 - выигрышный билет\n"
+            f"⬜ - пустой билет\n"
+            f"✅🧸 - ваш выигрышный выбор"
+        )
+
+        # Відправляємо повідомлення адміну про виграш
+        admin_text = (
+            f"🎰 <b>НОВЫЙ ВЫИГРЫШ В ИГРЕ «МИШКИ»</b>\n\n"
+            f"👤 @{username}\n"
+            f"🆔 ID: <code>{user_id}</code>\n"
+            f"🎁 Приз: 15⭐️\n"
+            f"🕐 Время: только что"
+        )
+
+        admin_markup = types.InlineKeyboardMarkup()
+        admin_markup.row(
+            types.InlineKeyboardButton("✅ Выведено", callback_data=f"game_done_{user_id}"),
+            types.InlineKeyboardButton("❌ Отклонить", callback_data=f"game_reject_{user_id}")
+        )
+        admin_markup.row(
+            types.InlineKeyboardButton("🔍 Профиль", callback_data=f"profile_from_gift_{user_id}")
+        )
+
+        bot.send_message(CHANNEL_ID, admin_text, reply_markup=admin_markup, parse_mode="HTML")
+
+    else:
+        text = (
+            f"😢 *К сожалению, пусто*\n\n"
+            f"Вы выбрали пустой билет ❌\n"
+            f"Попробуйте ещё раз!\n\n"
+            f"🍀 Удача улыбнётся вам в следующий раз!\n\n"
+            f"📊 *Результаты:*\n"
+            f"🧸 - выигрышный билет\n"
+            f"⬜ - пустой билет\n"
+            f"❌ - ваш пустой выбор"
+        )
+
+    save_data()
+
+    # Очищаємо сесію після показу результатів
+    if uid in game_sessions:
+        del game_sessions[uid]
+
+    # Додаємо кнопки дій
+    markup.row(
+        types.InlineKeyboardButton("🎲 Сыграть ещё", callback_data="play_game")
+    )
+
+    bot.edit_message_text(
+        text,
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=markup,
+        parse_mode="Markdown"
+    )
+
+    bot.answer_callback_query(call.id)
+
+# Обробка кнопки назад при виводі
+@bot.callback_query_handler(func=lambda call: call.data == "back_to_withdraw_start")
+def back_to_withdraw_start(call):
+    withdraw(call.message)
+    bot.answer_callback_query(call.id)
+
+# Обробка статистики гри
+@bot.callback_query_handler(func=lambda call: call.data == "game_stats")
+def show_game_stats(call):
+    user_id = call.from_user.id
+    uid = str(user_id)
+
+    stats = data["game_stats"].get(uid, {"played": 0, "won": 0})
+    balance = get_balance(user_id)
+
+    win_rate = (stats['won'] / stats['played'] * 100) if stats['played'] > 0 else 0
+
+    text = (
+        "📊 *Ваша статистика игры «🧸 Мишки»*\n\n"
+        f"💰 Баланс: *{balance}⭐️*\n"
+        f"🎮 Сыграно игр: *{stats['played']}*\n"
+        f"🎉 Выигрышей: *{stats['won']}*\n"
+        f"📈 Процент побед: *{win_rate:.1f}%*\n"
+        f"❌ Проигрышей: *{stats['played'] - stats['won']}*\n\n"
+        f"Общий призовой фонд: *{stats['won'] * 15}⭐️*"
+    )
+
+    markup = types.InlineKeyboardMarkup()
+    markup.row(types.InlineKeyboardButton("⬅ В меню игры", callback_data="back_to_game_menu"))
+
+    bot.edit_message_text(
+        text,
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=markup,
+        parse_mode="Markdown"
+    )
+
+    bot.answer_callback_query(call.id)
+
+
+# Повернення в меню гри
+@bot.callback_query_handler(func=lambda call: call.data == "back_to_game_menu")
+def back_to_game_menu(call):
+    user_id = call.from_user.id
+
+    text = "🛍️ Магазин подарков"
+
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("🎲 Перейти к оплате", callback_data="play_game")
+    )
+
+    bot.edit_message_text(
+        text,
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=markup
+    )
+
+    bot.answer_callback_query(call.id)
+
+# обробник кнопки one
+@bot.callback_query_handler(func=lambda call: call.data == "none")
+def none_callback(call):
+    bot.answer_callback_query(call.id)
+
+
+# Блокування користувача
+@bot.callback_query_handler(func=lambda call: call.data.startswith("banuser_"))
+def ban_user_start(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    uid = call.data.replace("banuser_", "")
+    admin_states[call.from_user.id] = {
+        "type": "ban_user",
+        "user_id": int(uid),
+        "chat_id": call.message.chat.id,
+        "msg_id": call.message.message_id
+    }
+
+    bot.send_message(call.message.chat.id, f"🚫 Введите причину блокировки пользователя {uid}:")
+
+
+# Розблокування користувача
+@bot.callback_query_handler(func=lambda call: call.data.startswith("unban_"))
+def unban_user(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    uid = call.data.replace("unban_", "")
+
+    if uid in data["banned"]:
+        del data["banned"][uid]
+        save_data()
+        bot.send_message(int(uid), "✅ Вы разблокированы! Теперь вы можете пользоваться ботом.")
+
+        # Оновлюємо повідомлення
+        balance = get_balance(int(uid))
+        text = (
+            f"👤 <b>Информация о пользователе</b>\n\n"
+            f"🆔 ID: <code>{uid}</code>\n"
+            f"📊 Статус: ✅ Активен\n"
+            f"💰 Баланс: <b>{balance}⭐️</b>\n"
+        )
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"banuser_{uid}"),
+            types.InlineKeyboardButton("💬 Написать", callback_data=f"msguser_{uid}")
+        )
+        markup.add(types.InlineKeyboardButton("👥 Рефералы", callback_data=f"reflist_{uid}"))  # ← ДОДАТИ
+        markup.add(types.InlineKeyboardButton("🔄 Обновить", callback_data=f"refresh_{uid}"))
+        markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+
+    bot.answer_callback_query(call.id, "✅ Пользователь разблокирован")
+
+
+
+# Написати повідомлення користувачу
+@bot.callback_query_handler(func=lambda call: call.data.startswith("msguser_"))
+def msg_user_start(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    uid = call.data.replace("msguser_", "")
+    admin_mode[call.from_user.id] = {
+        "step": "send_message_to_user",
+        "user_id": int(uid)
+    }
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⬅ Отменить", callback_data=f"refresh_{uid}"))
+
+    bot.send_message(
+        call.message.chat.id,
+        f"💬 Введите сообщение для пользователя {uid}:",
+        reply_markup=markup
+    )
+
+
+# Оновлення інформації про користувача
+@bot.callback_query_handler(func=lambda call: call.data.startswith("refresh_"))
+def refresh_user_info(call):
+    if call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "❌ Не админ")
+        return
+
+    uid = call.data.replace("refresh_", "")
+    balance = get_balance(int(uid))
+    is_user_banned = is_banned(int(uid))
+
+    tasks_completed = len(data.get("completed_tasks", {}).get(uid, []))
+    referrals_count = len(data.get("referrals", {}).get(uid, []))
+    game_stats_data = data.get("game_stats", {}).get(uid, {"played": 0, "won": 0})
+
+    status = "🚫 Заблокирован" if is_user_banned else "✅ Активен"
+    ban_reason = data.get("banned", {}).get(uid, "")
+
+    text = (
+        f"👤 <b>Информация о пользователе</b>\n\n"
+        f"🆔 ID: <code>{uid}</code>\n"
+        f"📊 Статус: {status}\n"
+        f"💰 Баланс: <b>{balance}⭐️</b>\n\n"
+        f"📋 Выполнено заданий: {tasks_completed}\n"
+        f"👥 Рефералов: {referrals_count}\n"
+        f"🎮 Игр сыграно: {game_stats_data['played']}\n"
+        f"🎉 Выигрышей в игре: {game_stats_data['won']}\n"
+    )
+
+    if is_user_banned:
+        text += f"\n🚫 Причина блокировки: {ban_reason}"
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+
+    if is_user_banned:
+        markup.add(types.InlineKeyboardButton("✅ Разблокировать", callback_data=f"unban_{uid}"))
+    else:
+        markup.add(types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"banuser_{uid}"))
+
+    markup.add(
+        types.InlineKeyboardButton("💬 Написать", callback_data=f"msguser_{uid}"),
+        types.InlineKeyboardButton("🔄 Обновить", callback_data=f"refresh_{uid}")
+    )
+    markup.add(
+        types.InlineKeyboardButton("👥 Рефералы", callback_data=f"reflist_{uid}"),
+        types.InlineKeyboardButton("➖ Снять звёзды", callback_data=f"take_stars_{uid}")  # ← ДОДАТИ
+    )
+    markup.add(types.InlineKeyboardButton("⬅ Назад", callback_data="sp_back"))
+
+    bot.answer_callback_query(call.id, "✅ Информация обновлена")
+
+# ----------------------------
+# Кнопка "Назад"
+# ----------------------------
+@bot.message_handler(func=lambda m: m.text == "⬅️ Назад")
+def back_to_menu(message):
+    # Перевіряємо підписку на спонсорів
+    if data.get("sponsor_channels"):
+        not_subscribed = check_subscriptions(message.from_user.id)
+        if not_subscribed:
+            show_subscription_check(message, message.from_user.id)
+            return
+
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.row("👤 Профиль", "📋 Задания")
+    markup.row("💸 Заработать ⭐️", "🎁 Вывести ⭐️")
+    markup.row("🛍️ Купить подарки")
+    if message.from_user.id == ADMIN_ID:
+        markup.row("⚙️ Админ панель")
+    bot.send_message(message.chat.id, "⬅️ Главное меню", reply_markup=markup)
+
+
+def send_tasks_after_delay(chat_id, user_id, delay=3):
+    """Відправляє завдання та відкладені повідомлення через вказану затримку"""
+    time.sleep(delay)
+
+    # Спочатку відправляємо завдання
+    send_task(chat_id, user_id)
+
+    # Потім відправляємо відкладені повідомлення у фоновому потоці
+    delayed_msgs = data.get("delayed_messages", [])
+    if delayed_msgs:
+        def send_delayed():
+            for msg in delayed_msgs:
+                try:
+                    time.sleep(msg['delay'])
+
+                    # Створюємо клавіатуру, якщо є кнопки
+                    markup = None
+                    if msg.get('buttons'):
+                        markup = types.InlineKeyboardMarkup()
+                        for btn in msg['buttons']:
+                            if 'url' in btn:
+                                markup.add(types.InlineKeyboardButton(btn['text'], url=btn['url']))
+
+                    # Відправляємо з фото або без
+                    if msg.get('photo'):
+                        try:
+                            bot.send_photo(chat_id, msg['photo'], caption=msg['text'],
+                                           parse_mode="HTML", reply_markup=markup)
+                        except:
+                            bot.send_message(chat_id, msg['text'], parse_mode="HTML", reply_markup=markup)
+                    else:
+                        try:
+                            bot.send_message(chat_id, msg['text'], parse_mode="HTML", reply_markup=markup)
+                        except:
+                            bot.send_message(chat_id, msg['text'], reply_markup=markup)
+                except:
+                    pass
+
+        threading.Thread(target=send_delayed).start()
+
+
+
+
+# ----------------------------
+# Захист від заблокованих
+# ----------------------------
+@bot.message_handler(func=lambda m: is_banned(m.from_user.id))
+def banned_user(message):
+    reason = data["banned"].get(str(message.from_user.id), "без причины")
+    bot.send_message(message.chat.id, f"🚫 Вы заблокированы\n\nПричина: {reason}")
+
+
+# ----------------------------
+# Запуск бота
+# ----------------------------
+if __name__ == "__main__":
+    print("Бот запущен")
+    bot.infinity_polling()
